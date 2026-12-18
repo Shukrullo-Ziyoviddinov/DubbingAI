@@ -1,0 +1,17 @@
+fastapi
+uvicorn
+python-multipart
+imageio-ffmpeg
+soundfile
+numpy
+python-dotenv
+pydantic
+pydantic-settings
+pymongo>=4.13,<5
+boto3
+httpx
+aiofiles
+tenacity
+psutil
+pytest
+
