@@ -5,15 +5,61 @@ from app.core.config import settings
 from app.services.gemini_client import GeminiClient
 from app.services.tts import decode_tts_audio
 
-VOICE_STYLES = {
-    'Zephyr':'bright','Puck':'upbeat','Charon':'informative','Kore':'firm','Fenrir':'excitable',
-    'Leda':'youthful','Orus':'firm','Aoede':'breezy','Callirrhoe':'easy-going','Autonoe':'bright',
-    'Enceladus':'breathy','Iapetus':'clear','Umbriel':'easy-going','Algieba':'smooth',
-    'Despina':'smooth','Erinome':'clear','Algenib':'gravelly','Rasalgethi':'informative',
-    'Laomedeia':'upbeat','Achernar':'soft','Alnilam':'firm','Schedar':'even','Gacrux':'mature',
-    'Pulcherrima':'forward','Achird':'friendly','Zubenelgenubi':'casual','Vindemiatrix':'gentle',
-    'Sadachbia':'lively','Sadaltager':'knowledgeable','Sulafat':'warm'}
+VOICE_PROFILES = {
+    'Zephyr': ('female', 'young', 'bright'),
+    'Puck': ('male', 'young', 'upbeat'),
+    'Charon': ('male', 'adult', 'informative'),
+    'Kore': ('female', 'adult', 'firm'),
+    'Fenrir': ('male', 'adult', 'excitable'),
+    'Leda': ('female', 'young', 'youthful'),
+    'Orus': ('male', 'adult', 'firm'),
+    'Aoede': ('female', 'young', 'breezy'),
+    'Callirrhoe': ('female', 'adult', 'easy-going'),
+    'Autonoe': ('female', 'adult', 'bright'),
+    'Enceladus': ('male', 'adult', 'breathy'),
+    'Iapetus': ('male', 'adult', 'clear'),
+    'Umbriel': ('male', 'adult', 'easy-going'),
+    'Algieba': ('male', 'adult', 'smooth'),
+    'Despina': ('female', 'adult', 'smooth'),
+    'Erinome': ('female', 'adult', 'clear'),
+    'Algenib': ('male', 'senior', 'gravelly'),
+    'Rasalgethi': ('male', 'senior', 'informative'),
+    'Laomedeia': ('female', 'young', 'upbeat'),
+    'Achernar': ('female', 'young', 'soft'),
+    'Alnilam': ('male', 'adult', 'firm'),
+    'Schedar': ('male', 'adult', 'even'),
+    'Gacrux': ('female', 'senior', 'mature'),
+    'Pulcherrima': ('female', 'adult', 'forward'),
+    'Achird': ('male', 'young', 'friendly'),
+    'Zubenelgenubi': ('male', 'young', 'casual'),
+    'Vindemiatrix': ('female', 'senior', 'gentle'),
+    'Sadachbia': ('male', 'young', 'lively'),
+    'Sadaltager': ('male', 'adult', 'knowledgeable'),
+    'Sulafat': ('female', 'adult', 'warm'),
+}
+VOICE_STYLES = {name: style for name, (_, _, style) in VOICE_PROFILES.items()}
 SAMPLE_TEXT = 'Bugun go‘zal kun. O‘zbekiston bo‘ylab sayohat qilamiz. G‘ayrat, shijoat va mehr bilan olg‘a boramiz.'
+
+
+def _pick_voice(available: list[str], gender: str, age_group: str, description: str) -> tuple[str, str]:
+    target_age = 'young' if age_group == 'child' else age_group
+    pool = [v for v in available if VOICE_PROFILES[v][0] == gender] if gender in ('female', 'male') else available
+    if not pool:
+        pool = available
+    if target_age in ('young', 'adult', 'senior'):
+        age_pool = [v for v in pool if VOICE_PROFILES[v][1] == target_age]
+        if age_pool:
+            pool = age_pool
+    preferred = next((v for v in pool if VOICE_PROFILES[v][2] in description), pool[0])
+    matched_gender = gender in ('female', 'male') and VOICE_PROFILES[preferred][0] == gender
+    matched_style = VOICE_PROFILES[preferred][2] in description
+    if matched_gender and target_age in ('young', 'adult', 'senior'):
+        rationale = f'Gender ({gender}) and age ({age_group}) match'
+    elif matched_style:
+        rationale = 'Descriptive style match'
+    else:
+        rationale = 'Distinct available voice; review required'
+    return preferred, rationale
 
 
 def cast(speakers, existing, model):
@@ -27,9 +73,13 @@ def cast(speakers, existing, model):
         if not available:
             raise ValueError('Distinct prebuilt voices exhausted; manual casting required')
         description=speaker.get('description','').lower()
-        preferred=next((v for v in available if VOICE_STYLES[v] in description),available[0])
+        gender=speaker.get('gender','unknown')
+        age_group=speaker.get('ageGroup','unknown')
+        preferred,rationale=_pick_voice(available,gender,age_group,description)
         result[identity]=dict(voice=preferred,model=model,source='suggested',
-            rationale='Descriptive style match' if VOICE_STYLES[preferred] in description else 'Distinct available voice; review required',
+            gender=gender,ageGroup=age_group,
+            pitchShiftSemitones=2.5 if age_group=='child' else 0.0,
+            rationale=rationale,
             originalDescription=speaker.get('description',''),pronunciationReviewed=False,
             updatedAt=datetime.now(UTC).isoformat())
         used.add(preferred)

@@ -101,6 +101,8 @@ def test_background(monkeypatch):
     db = mongomock.MongoClient(tz_aware=True).dubbing.jobs
     monkeypatch.setattr(main, "connect", lambda app: setattr(app.state, "jobs", db))
     monkeypatch.setattr(main.settings, "storage_provider", "local")
+    monkeypatch.setattr(main.settings, "admin_password", type(main.settings.admin_password)(""))
+    monkeypatch.setattr(main.settings, "api_access_token", type(main.settings.api_access_token)(""))
     with TestClient(main.app) as api:
         uid = api.post("/api/jobs", json={}).json()["jobId"]
         store = main.app.state.store

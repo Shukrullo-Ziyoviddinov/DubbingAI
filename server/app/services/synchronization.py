@@ -44,9 +44,91 @@ def _atempo_chain(tempo: float) -> str:
     return ','.join(factors)
 
 
-def time_stretch(source: Path, destination: Path, tempo: float) -> None:
-    """Stretch audio tempo while preserving pitch via FFmpeg rubberband (with atempo fallback)."""
-    if abs(tempo - 1.0) < 0.01:
+def _dialogue_files(root: Path, context) -> list[tuple[Path, float, float]]:
+    results = getattr(context, 'results', None) or {}
+    parts = ((results.get('separating_dialogue') or {}).get('output') or {}).get('parts') or []
+    files = []
+    offset = 0.0
+    for part in parts:
+        fpath = (root / 'stems' / part['dialogue']).resolve()
+        if fpath.is_relative_to((root / 'stems').resolve()) and fpath.is_file():
+            dur = float(sf.info(fpath).duration)
+            files.append((fpath, offset, dur))
+            offset += dur
+    return files
+
+
+def _refine_interval(files: list[tuple[Path, float, float]], orig_start: float, orig_end: float) -> tuple[float, float, bool]:
+    """Snap transcript start/end to actual acoustic speech onset/offset in separated dialogue.wav."""
+    if not files:
+        return orig_start, orig_end, False
+    total = files[-1][1] + files[-1][2]
+    win_start = max(0.0, orig_start - 0.35)
+    win_end = min(total, orig_end + 0.35)
+    if win_end <= win_start + 0.1:
+        return orig_start, orig_end, False
+
+    chunks = []
+    sr = 0
+    for fpath, fstart, fdur in files:
+        fend = fstart + fdur
+        if win_end <= fstart or win_start >= fend:
+            continue
+        info = sf.info(fpath)
+        sr = info.samplerate
+        s_idx = max(0, int(round((max(win_start, fstart) - fstart) * sr)))
+        e_idx = min(info.frames, int(round((min(win_end, fend) - fstart) * sr)))
+        if e_idx > s_idx:
+            with sf.SoundFile(fpath) as reader:
+                reader.seek(s_idx)
+                chunks.append(reader.read(e_idx - s_idx, dtype='float32', always_2d=True).mean(axis=1))
+    if not chunks or not sr:
+        return orig_start, orig_end, False
+
+    samples = np.concatenate(chunks)
+    hop = max(1, int(round(0.01 * sr)))
+    win = max(hop, int(round(0.02 * sr)))
+    if len(samples) < win:
+        return orig_start, orig_end, False
+
+    rms = np.array(
+        [float(np.sqrt(np.mean(np.square(samples[i:i + win], dtype=np.float64)))) for i in range(0, len(samples) - win + 1, hop)],
+        dtype=np.float32,
+    )
+    peak = float(np.max(rms)) if len(rms) else 0.0
+    if peak < 0.012:
+        return orig_start, orig_end, False
+    active = np.where(rms >= max(0.012, peak * 0.12))[0]
+    if not len(active):
+        return orig_start, orig_end, False
+
+    onset = win_start + float(active[0]) * 0.01
+    offset = win_start + float(active[-1]) * 0.01 + 0.02
+    refined_start = min(max(onset, orig_start - 0.30), orig_start + 0.45)
+    refined_end = min(max(offset, refined_start + 0.15, orig_end - 0.35), orig_end + 0.35)
+    return round(refined_start, 3), round(refined_end, 3), True
+
+
+def _trim_edge_silence(wav_path: Path) -> None:
+    """Trim leading/trailing near-zero digital silence so dubbed speech starts cleanly on onset."""
+    data, sr = sf.read(wav_path, dtype='float32')
+    if data.ndim > 1:
+        data = data.mean(axis=1)
+    active = np.where(np.abs(data) > 0.005)[0]
+    if not len(active):
+        return
+    pad = int(round(0.015 * sr))
+    start = max(0, int(active[0]) - pad)
+    end = min(len(data), int(active[-1]) + pad)
+    if start > 0 or end < len(data):
+        tmp = wav_path.with_suffix('.trim.wav')
+        sf.write(tmp, data[start:end], sr, subtype='PCM_16')
+        tmp.replace(wav_path)
+
+
+def time_stretch(source: Path, destination: Path, tempo: float, pitch_semitones: float = 0.0) -> None:
+    """Stretch audio tempo while preserving (or shifting for child age) pitch via FFmpeg."""
+    if abs(tempo - 1.0) < 0.01 and abs(pitch_semitones) < 0.1:
         data, sr = sf.read(source, dtype='float32')
         tmp = destination.with_suffix('.tmp.wav')
         sf.write(tmp, data, sr, subtype='PCM_16')
@@ -54,7 +136,11 @@ def time_stretch(source: Path, destination: Path, tempo: float) -> None:
         return
 
     tmp = destination.with_suffix('.tmp.wav')
-    for filt in (f'rubberband=tempo={tempo:.6f}:pitch=1.0', _atempo_chain(tempo)):
+    pitch_factor = 2.0 ** (pitch_semitones / 12.0)
+    filters = [f'rubberband=tempo={tempo:.6f}:pitch={pitch_factor:.6f}']
+    if abs(pitch_semitones) < 0.1:
+        filters.append(_atempo_chain(tempo))
+    for filt in filters:
         cmd = [
             settings.ffmpeg_path,
             '-y',
@@ -139,7 +225,8 @@ def _condense_and_resynthesize(
         raise ValueError('Invalid condensed segment ID or empty text')
 
     updated_seg = {**seg, 'text': condensed.shortText.strip()}
-    tts_prompt = build_tts_prompt(updated_seg, perf)
+    age_group = ((context.doc.get('voiceAssignments') or {}).get(tts_item.get('speakerId', '')) or {}).get('ageGroup', 'unknown')
+    tts_prompt = build_tts_prompt(updated_seg, perf, age_group=age_group)
     tts_payload = {
         'contents': [{'parts': [{'text': tts_prompt}]}],
         'generationConfig': {
@@ -184,6 +271,7 @@ def align_speech(path: Path, context) -> dict:
 
     aligned_items = []
     translation_updated = False
+    dialogue_files = _dialogue_files(root, context)
     prev_speaker = None
     prev_end = 0.0
     max_end = float(context.doc.get('durationSeconds') or 0.0)
@@ -201,8 +289,7 @@ def align_speech(path: Path, context) -> dict:
         if not src_wav.is_relative_to((root / 'tts').resolve()) or not src_wav.is_file():
             raise ValueError(f'Invalid TTS file for {seg_id}')
 
-        orig_start = float(seg['start'])
-        orig_end = float(seg['end'])
+        orig_start, orig_end, onset_refined = _refine_interval(dialogue_files, float(seg['start']), float(seg['end']))
         slot_duration = max(0.1, orig_end - orig_start)
         tts_duration = float(sf.info(src_wav).duration)
         condensed = False
@@ -230,11 +317,13 @@ def align_speech(path: Path, context) -> dict:
             if ratio > MAX_NATURAL_TEMPO:
                 needs_review = True
 
+        speaker_id = tts_item.get('speakerId', 'UNKNOWN')
+        pitch_semitones = float(((context.doc.get('voiceAssignments') or {}).get(speaker_id) or {}).get('pitchShiftSemitones', 0.0))
         out_wav = seg_dir / f'{seg_id}.wav'
-        time_stretch(src_wav, out_wav, tempo)
+        time_stretch(src_wav, out_wav, tempo, pitch_semitones=pitch_semitones)
+        _trim_edge_silence(out_wav)
         aligned_duration = float(sf.info(out_wav).duration)
 
-        speaker_id = tts_item.get('speakerId', 'UNKNOWN')
         overlap_with_prev = orig_start < prev_end
         aligned_start = orig_start
         if overlap_with_prev and (speaker_id == prev_speaker or speaker_id == 'UNKNOWN'):
@@ -263,6 +352,7 @@ def align_speech(path: Path, context) -> dict:
                 condensed=condensed,
                 regenerated=regenerated,
                 overlapWithPrevious=overlap_with_prev,
+                acousticOnsetRefined=onset_refined,
                 preservedPauses=pause_count,
                 needsReview=needs_review,
                 file=f'sync/segments/{seg_id}.wav',

@@ -10,7 +10,7 @@ from app.services.speaker_detection import audio_part, read_clip
 import soundfile as sf
 
 Emotion = Literal['neutral','happy','fear','anger','surprise','sadness','sarcasm','excitement','unclear']
-Delivery = Literal['normal','laughing','crying','shouting','whispering','breathy']
+Delivery = Literal['normal','laughing','crying','shouting','whispering','breathy','staccato']
 
 
 class Event(BaseModel):
@@ -99,8 +99,10 @@ def analyze(path,context):
             'Describe audible delivery and contextual cues, not internal mental health or real identity. '
             'Audio is primary; background music alone does not establish emotion. Visual expressions may belong '
             'to a listener, so do not attribute them to the speaker without evidence. '
-            'For EVERY segment return its exact ID. emotion can be unclear. delivery includes laughter/crying/'
-            'shouting/whispering/breathy when audible. Mark uncertainty when modalities disagree or speaker is unknown. '
+            'For EVERY segment return its exact ID. emotion can be unclear. delivery MUST capture audible '
+            'shouting, whispering, laughing, crying, breathy, or staccato (word-by-word deliberate emphasis) '
+            'whenever present — do not default to normal if vocal energy or articulation clearly shifts. '
+            'Mark uncertainty when modalities disagree or speaker is unknown. '
             'events are audible breaths, pauses, laughs or sobs with seconds RELATIVE TO THIS AUDIO CLIP. '
             'Write concise Uzbek performance instructions preserving audible pace, intensity and pauses. '
             'Do not invent events. Clip start on video timeline: '+str(start)+'. '

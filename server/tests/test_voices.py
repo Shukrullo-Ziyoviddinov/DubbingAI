@@ -1,6 +1,22 @@
 import pytest
-from app.services.voice_manager import cast,VOICE_STYLES
+from app.services.voice_manager import cast, VOICE_PROFILES, VOICE_STYLES
 from test_api import client
+
+
+def test_gender_and_age_casting():
+    people = [
+        dict(id='SPEAKER_01', gender='female', ageGroup='child', description='bright'),
+        dict(id='SPEAKER_02', gender='female', ageGroup='senior', description='gentle'),
+        dict(id='SPEAKER_03', gender='male', ageGroup='young', description='upbeat'),
+        dict(id='SPEAKER_04', gender='male', ageGroup='senior', description='gravelly'),
+    ]
+    result = cast(people, {}, 'model')
+    assert VOICE_PROFILES[result['SPEAKER_01']['voice']][0] == 'female'
+    assert VOICE_PROFILES[result['SPEAKER_01']['voice']][1] == 'young'
+    assert result['SPEAKER_01']['pitchShiftSemitones'] == 2.5
+    assert VOICE_PROFILES[result['SPEAKER_02']['voice']] == ('female', 'senior', 'gentle')
+    assert VOICE_PROFILES[result['SPEAKER_03']['voice']] == ('male', 'young', 'upbeat')
+    assert VOICE_PROFILES[result['SPEAKER_04']['voice']] == ('male', 'senior', 'gravelly')
 
 
 def test_distinct_stable_assignments():

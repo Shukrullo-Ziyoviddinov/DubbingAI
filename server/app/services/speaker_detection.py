@@ -3,6 +3,7 @@ import base64
 import io
 import json
 from math import gcd
+from typing import Literal
 
 import numpy as np
 import soundfile as sf
@@ -16,6 +17,8 @@ class Voice(BaseModel):
     model_config = ConfigDict(extra='forbid')
     label: str = Field(min_length=1,max_length=60)
     description: str = Field(max_length=500)
+    gender: Literal['female','male','unknown'] = 'unknown'
+    ageGroup: Literal['child','young','adult','senior','unknown'] = 'unknown'
 
 
 class Turn(BaseModel):
@@ -75,6 +78,7 @@ def integrate(result,registry,turns,offset,duration):
             mapping[voice.label]=identity
             first=next(t for t in result.turns if t.label==voice.label and not t.uncertain)
             registry[identity]=dict(id=identity,name=f'Personaj {len(registry)+1}',
+                gender=voice.gender,ageGroup=voice.ageGroup,
                 description=voice.description,reference=dict(start=offset+first.start,end=offset+min(first.end,first.start+3)))
     for turn in result.turns:
         turns.append(dict(start=round(offset+turn.start,3),end=round(offset+min(duration,turn.end),3),
@@ -108,11 +112,22 @@ def detect(path,context):
             raise ValueError('More than 30 reference voices require manual grouping')
         parts=[{'text':'Audio diarization only. Identify anonymous voices, never real people. '
             'Use existing SPEAKER IDs by comparing the labelled reference clips. New distinct voices use NEW_1 etc. '
+            'For each new voice, classify gender (female, male, unknown) and approximate ageGroup '
+            '(child for under 10 years old, young for teen/young adult, adult for middle-aged, senior for elderly, unknown) '
+            'using audible vocal pitch/timbre and optional video frames. '
             'Voice descriptions must cover audible pitch, timbre, pace and accent only. Do not infer sensitive traits. '
             'UNKNOWN or uncertain=true if ambiguous. Return turns ONLY for the final MAIN clip. '
             'start/end are seconds relative to MAIN. Preserve overlapping turns for simultaneous speech. '
             'Do not force a match based on text, emotion or a character name. Return all new voice descriptions. '
             'Existing IDs: '+json.dumps(list(registry))}]
+        frames_manifest=root/'frames/manifest.json'
+        if frames_manifest.is_file():
+            frames_data=json.loads(frames_manifest.read_text(encoding='utf-8'))
+            win_frames=[f for f in frames_data.get('frames',[]) if any(start<=r['time']<=end for r in f.get('references',[]))][:3]
+            for frame in win_frames:
+                img=(root/frame['file']).resolve()
+                if img.is_file() and img.is_relative_to((root/'frames').resolve()) and img.stat().st_size<=settings.frame_max_bytes:
+                    parts.append({'inlineData':{'mimeType':'image/jpeg','data':base64.b64encode(img.read_bytes()).decode()}})
         seconds=end-start
         for identity,voice in registry.items():
             ref=voice['reference']

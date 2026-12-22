@@ -16,7 +16,9 @@ export default function DownloadResult({job, busy, onConfirm}) {
     return <div className="audio-result"><b>Yuklab olish yakunlandi</b><p>Vaqtinchalik fayllar xavfsiz tozalandi.</p></div>
   }
   const url = `${base}/api/jobs/${job.jobId}/download?format=${format}`
+  const previewUrl = `${base}/api/jobs/${job.jobId}/download?format=mp4`
   return <div className="download-box">
+    <video controls src={previewUrl} style={{width:'100%',borderRadius:12,maxHeight:240,background:'#000'}}/>
     <Dropdown label="Yuklab olish formati" value={format} disabled={busy} options={FORMATS} onChange={setFormat}/>
     <a className="download-btn" href={url} download={`dubbed.${format}`}>Natijani yuklab olish ({format.toUpperCase()})</a>
     <button className="remove" disabled={busy} onClick={onConfirm}>

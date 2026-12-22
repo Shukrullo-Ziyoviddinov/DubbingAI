@@ -1,8 +1,16 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 
 export default function VideoUpload({limit, file, setFile, locked}) {
   const [error, setError] = useState('')
   const [drag, setDrag] = useState(false)
+  const [preview, setPreview] = useState('')
+  useEffect(() => {
+    if (!(file instanceof File)) return
+    const url = URL.createObjectURL(file)
+    const timer = setTimeout(() => setPreview(url), 0)
+    return () => { clearTimeout(timer); URL.revokeObjectURL(url) }
+  }, [file])
+  const previewUrl = file instanceof File ? preview : ''
   function choose(f) {
     if (locked || !f) return
     const valid = /\.(mp4|mov|mkv|webm)$/i.test(f.name) && f.size > 0 && f.size <= limit*1024**2
@@ -18,6 +26,7 @@ export default function VideoUpload({limit, file, setFile, locked}) {
       <span>{file ? (file.size/1024**2).toFixed(2)+' MB' : 'MP4, MKV, MOV, WebM · '+limit+' MB gacha'}</span>
       <em>{locked?'Video tanlandi':file?'Boshqa video tanlash':'Video tanlash'}</em>
     </label>
+    {previewUrl && <video controls src={previewUrl} style={{width:'100%',marginTop:14,borderRadius:12,maxHeight:260,background:'#000'}}/>}
     {error && <p role="alert">{error}</p>}
   </>
 }

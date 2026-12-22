@@ -117,6 +117,47 @@ def test_align_speech_handles_overlaps_and_tempo(tmp_path):
     assert (tmp_path / 'sync/dubbed_speech.wav').is_file()
 
 
+def test_align_speech_refines_onset_from_dialogue_stem(tmp_path):
+    (tmp_path / 'input').mkdir()
+    video = tmp_path / 'input/video.mp4'
+    video.write_bytes(b'v')
+    (tmp_path / 'translated').mkdir()
+    (tmp_path / 'tts').mkdir()
+    (tmp_path / 'stems').mkdir()
+
+    # Dialogue stem is silent until 1.25s, then active from 1.25s to 2.30s
+    sr = 44100
+    stem = np.zeros((int(3.0 * sr), 2), dtype=np.float32)
+    t = np.linspace(0, 1.05, int(1.05 * sr), endpoint=False)
+    tone = (0.25 * np.sin(2 * np.pi * 220.0 * t)).astype(np.float32)
+    s0 = int(1.25 * sr)
+    stem[s0:s0 + len(tone), 0] = tone
+    stem[s0:s0 + len(tone), 1] = tone
+    sf.write(tmp_path / 'stems/part_000000_dialogue.wav', stem, sr, subtype='FLOAT')
+
+    _write_tone(tmp_path / 'tts/seg_01.wav', 0.9)
+    (tmp_path / 'translated/dialogue_uz.json').write_text(
+        json.dumps({'segments': [{'id': 'seg_01', 'start': 1.0, 'end': 2.5, 'text': 'Salom', 'speakerIds': ['SPEAKER_01']}]}),
+        encoding='utf-8',
+    )
+    (tmp_path / 'tts/manifest.json').write_text(
+        json.dumps({'segments': [{'segmentId': 'seg_01', 'speakerId': 'SPEAKER_01', 'status': 'done', 'file': 'tts/seg_01.wav'}]}),
+        encoding='utf-8',
+    )
+    ctx = SimpleNamespace(
+        doc={'durationSeconds': 3.0},
+        results={'separating_dialogue': {'output': {'parts': [{'dialogue': 'part_000000_dialogue.wav'}]}}},
+        check_stop=lambda: None,
+        report=lambda pct, **kw: None,
+        generate=lambda *a, **kw: None,
+    )
+    align_speech(video, ctx)
+    manifest = json.loads((tmp_path / 'sync/manifest.json').read_text(encoding='utf-8'))
+    seg = manifest['segments'][0]
+    assert seg['acousticOnsetRefined'] is True
+    assert 1.20 <= seg['alignedStart'] <= 1.30
+
+
 def test_align_speech_condenses_and_resynthesizes_overlong_segment(tmp_path, monkeypatch):
     from app.core.config import settings
 

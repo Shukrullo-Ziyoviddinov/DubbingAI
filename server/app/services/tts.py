@@ -27,11 +27,12 @@ EMOTION_HINTS = {
 
 DELIVERY_HINTS = {
     'normal': '',
-    'laughing': 'speak with natural light laughter or chuckle in the voice',
-    'crying': 'speak with tearful, choked, crying emotion',
-    'shouting': 'speak loudly with raised, shouting projection',
-    'whispering': 'speak softly in a quiet whisper',
-    'breathy': 'speak with an airy, breathy vocal quality',
+    'laughing': 'speak with natural audible laughter or chuckle woven into the voice',
+    'crying': 'speak with tearful, trembling, choked crying emotion',
+    'shouting': 'project loudly and forcefully as if shouting in intense emotion',
+    'whispering': 'speak very softly in a quiet, intimate whisper',
+    'breathy': 'speak with an airy, breathless, urgent vocal quality',
+    'staccato': 'articulate each word distinctly and deliberately, word-by-word with crisp separation',
 }
 
 SPEED_HINTS = {
@@ -113,7 +114,7 @@ def _pause_guidance(events: list[dict], seg_start: float, seg_end: float) -> str
     return '; '.join(notes[:5])
 
 
-def build_tts_prompt(segment: dict, performance: dict | None) -> str:
+def build_tts_prompt(segment: dict, performance: dict | None, age_group: str = 'unknown') -> str:
     """Build Uzbek dubbing TTS prompt with emotion, delivery, speed, and pause cues."""
     perf = performance or {}
     emotion = perf.get('emotion', 'neutral')
@@ -127,21 +128,25 @@ def build_tts_prompt(segment: dict, performance: dict | None) -> str:
     target_dur = round(max(0.1, seg_end - seg_start), 2)
 
     cues = [
-        'Speak naturally in Uzbek (Latin script) for film dubbing.',
-        'Read ONLY the exact dialogue text below without adding extra words or sound labels.',
-        f'Emotional tone: {EMOTION_HINTS.get(emotion, EMOTION_HINTS["neutral"])} (intensity: {intensity}).',
-        SPEED_HINTS.get(speed, SPEED_HINTS['normal']),
-        f'Target duration: around {target_dur} seconds.',
+        "# DIRECTOR'S NOTES (Do NOT speak these notes aloud)",
+        'Language: Natural spoken Uzbek (Latin script) for expressive film dubbing.',
+        f'Style & Emotion: {EMOTION_HINTS.get(emotion, EMOTION_HINTS["neutral"])} (intensity: {intensity}).',
+        'Pace: ' + SPEED_HINTS.get(speed, SPEED_HINTS['normal']) + f' Target duration: ~{target_dur} seconds.',
     ]
+    if age_group == 'child':
+        cues.append('Voice age: bright, youthful, child-like tone (under 10 years old).')
+    elif age_group == 'senior':
+        cues.append('Voice age: mature, seasoned, elderly tone.')
     delivery_notes = [DELIVERY_HINTS[d] for d in delivery if d in DELIVERY_HINTS and DELIVERY_HINTS[d]]
     if delivery_notes:
-        cues.append('Vocal delivery: ' + '; '.join(delivery_notes) + '.')
+        cues.append('Vocal Delivery: ' + '; '.join(delivery_notes) + '.')
     event_note = _pause_guidance(events, seg_start, seg_end)
     if event_note:
-        cues.append('Timing & non-verbal cues: ' + event_note + '.')
+        cues.append('Pauses & Non-verbal Cues: ' + event_note + '.')
     if instruction:
-        cues.append('Performance note: ' + instruction)
-    cues.append('Dialogue to speak:\n' + segment['text'].strip())
+        cues.append('Scene Direction: ' + instruction)
+    cues.append('#### TRANSCRIPT (Read ONLY this exact Uzbek text in the style above):')
+    cues.append(segment['text'].strip())
     return '\n'.join(cues)
 
 
@@ -239,7 +244,8 @@ def synthesize(path: Path, context) -> dict:
         if not SAFE_ID.match(seg_id):
             raise ValueError(f'Unsafe segment ID: {seg_id}')
         speaker_id, voice, model = _resolve_voice(seg, assignments, default_model)
-        prompt = build_tts_prompt(seg, emotions_by_id.get(seg_id))
+        age_group = (assignments.get(speaker_id) or {}).get('ageGroup', 'unknown')
+        prompt = build_tts_prompt(seg, emotions_by_id.get(seg_id), age_group=age_group)
         gen_config = {
             'responseModalities': ['AUDIO'],
             'speechConfig': {'voiceConfig': {'prebuiltVoiceConfig': {'voiceName': voice}}},

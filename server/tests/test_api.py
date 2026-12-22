@@ -11,6 +11,8 @@ from app.utils.file_utils import validate_video
 def client(monkeypatch):
     monkeypatch.setattr(main, "connect", lambda app: None)
     monkeypatch.setattr(main.settings, "storage_provider", "local")
+    monkeypatch.setattr(main.settings, "admin_password", type(main.settings.admin_password)(""))
+    monkeypatch.setattr(main.settings, "api_access_token", type(main.settings.api_access_token)(""))
     with TestClient(main.app) as c:
         yield c
 

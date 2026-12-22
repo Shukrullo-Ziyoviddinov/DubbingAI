@@ -148,12 +148,12 @@ def _ai_qc_batch(root: Path, context, group: list[dict], emotions_by_id: dict, s
     return {item.segmentId: item for item in parsed.segments}
 
 
-def _repair_segment(root: Path, context, seg: dict, perf: dict | None, voice: str, model: str, issues: list[str]) -> bool:
+def _repair_segment(root: Path, context, seg: dict, perf: dict | None, voice: str, model: str, issues: list[str], age_group: str = 'unknown', pitch_semitones: float = 0.0) -> bool:
     """Re-synthesize and re-align a single problematic segment once."""
     sid = seg['id']
     tts_path = root / 'tts' / f'{sid}.wav'
     sync_path = root / 'sync/segments' / f'{sid}.wav'
-    base_prompt = build_tts_prompt(seg, perf)
+    base_prompt = build_tts_prompt(seg, perf, age_group=age_group)
     fix_note = 'QC fix: pronounce every Uzbek word clearly and match the requested emotion naturally.'
     if issues:
         fix_note += ' Address: ' + '; '.join(issues[:3])
@@ -174,7 +174,7 @@ def _repair_segment(root: Path, context, seg: dict, perf: dict | None, voice: st
     slot_dur = max(0.1, float(seg['end']) - float(seg['start']))
     ratio = float(meta['durationSeconds']) / slot_dur
     tempo = min(ratio, 1.50) if ratio > 1.02 else 1.0
-    time_stretch(tts_path, sync_path, tempo)
+    time_stretch(tts_path, sync_path, tempo, pitch_semitones=pitch_semitones)
     return True
 
 
@@ -307,8 +307,10 @@ def check_quality(path: Path, context) -> dict:
             assigned = assignments.get(sp_id) or {}
             voice = assigned.get('voice') or tts_item.get('voice') or 'Charon'
             model = assigned.get('model') or tts_item.get('model') or settings.gemini_tts_model
+            age_group = assigned.get('ageGroup', 'unknown')
+            pitch_semitones = float(assigned.get('pitchShiftSemitones', 0.0))
             if model:
-                repaired = _repair_segment(root, context, t_seg, emotions_by_id.get(sid), voice, model, issues)
+                repaired = _repair_segment(root, context, t_seg, emotions_by_id.get(sid), voice, model, issues, age_group=age_group, pitch_semitones=pitch_semitones)
                 if repaired:
                     repaired_count += 1
 

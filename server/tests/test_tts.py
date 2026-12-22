@@ -95,7 +95,7 @@ def test_build_tts_prompt_includes_emotion_delivery_speed_and_pauses():
     seg = {'id': 'seg_01', 'start': 1.0, 'end': 4.0, 'text': 'Bu juda muhim gap.'}
     perf = {
         'emotion': 'fear',
-        'delivery': ['whispering', 'breathy'],
+        'delivery': ['whispering', 'breathy', 'staccato'],
         'speed': 'slow',
         'intensity': 'high',
         'events': [
@@ -104,10 +104,13 @@ def test_build_tts_prompt_includes_emotion_delivery_speed_and_pauses():
         ],
         'instruction': 'Qo‘rquv bilan shivirlab ayting.',
     }
-    prompt = build_tts_prompt(seg, perf)
+    prompt = build_tts_prompt(seg, perf, age_group='child')
+    assert "DIRECTOR'S NOTES" in prompt
+    assert 'word-by-word' in prompt.lower()
+    assert 'child-like' in prompt.lower()
     assert 'Bu juda muhim gap.' in prompt
     assert 'whisper' in prompt.lower()
-    assert 'breathy' in prompt.lower()
+    assert 'breathless' in prompt.lower()
     assert 'slowly' in prompt.lower()
     assert 'pause' in prompt.lower()
     assert 'sob' in prompt.lower()
