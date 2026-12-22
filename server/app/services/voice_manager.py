@@ -3,7 +3,7 @@ from datetime import datetime, UTC
 
 from app.core.config import settings
 from app.services.gemini_client import GeminiClient
-from app.services.tts import decode_tts_audio
+from app.services.tts import build_tts_payload, decode_tts_audio
 
 VOICE_PROFILES = {
     'Zephyr': ('female', 'young', 'bright'),
@@ -103,9 +103,7 @@ def sample(workspace, model, voice):
     destination=target/(voice+'.wav')
     client=GeminiClient(workspace)
     try:
-        payload={'contents':[{'parts':[{'text':'Speak naturally in Uzbek. Read only this text: '+SAMPLE_TEXT}]}],
-            'generationConfig':{'responseModalities':['AUDIO'],'speechConfig':{
-                'voiceConfig':{'prebuiltVoiceConfig':{'voiceName':voice}}}}}
+        payload, _ = build_tts_payload({'start': 0.0, 'end': 8.0, 'text': SAMPLE_TEXT}, None, voice, model)
         response=client.generate(model,payload)
         raw, _ = decode_tts_audio(response)
         temporary=destination.with_suffix('.tmp')

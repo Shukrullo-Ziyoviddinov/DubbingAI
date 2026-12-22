@@ -155,7 +155,7 @@ def test_align_speech_refines_onset_from_dialogue_stem(tmp_path):
     manifest = json.loads((tmp_path / 'sync/manifest.json').read_text(encoding='utf-8'))
     seg = manifest['segments'][0]
     assert seg['acousticOnsetRefined'] is True
-    assert 1.20 <= seg['alignedStart'] <= 1.30
+    assert 1.12 <= seg['alignedStart'] <= 1.25
 
 
 def test_align_speech_condenses_and_resynthesizes_overlong_segment(tmp_path, monkeypatch):

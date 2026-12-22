@@ -7,6 +7,7 @@ from typing import Protocol
 
 import numpy as np
 import soundfile as sf
+from scipy.signal import butter, sosfiltfilt
 
 from app.core.config import settings
 
@@ -24,6 +25,47 @@ def _rms_db(samples: np.ndarray) -> float:
     if rms <= 1e-9:
         return -90.0
     return round(20.0 * math.log10(rms), 2)
+
+
+def _suppress_dialogue_leakage(bg_path: Path, sr: int, intervals: list[tuple[float, float]]) -> int:
+    """Attenuate 250-3600 Hz speech-band leakage in background.wav during original dialogue intervals."""
+    if not intervals:
+        return 0
+    data, file_sr = sf.read(bg_path, dtype='float32', always_2d=True)
+    n = len(data)
+    if n < 32 or file_sr <= 8000:
+        return 0
+
+    mask = np.zeros(n, dtype=np.float32)
+    ramp = max(1, int(round(0.04 * file_sr)))
+    applied = 0
+    for start, end in intervals:
+        s = max(0, int(round(start * file_sr)))
+        e = min(n, int(round(end * file_sr)))
+        if e <= s:
+            continue
+        applied += 1
+        mask[s:e] = 1.0
+        r_in = min(ramp, s)
+        if r_in > 0:
+            mask[s - r_in:s] = np.maximum(mask[s - r_in:s], np.linspace(0.0, 1.0, r_in, dtype=np.float32))
+        r_out = min(ramp, n - e)
+        if r_out > 0:
+            mask[e:e + r_out] = np.maximum(mask[e:e + r_out], np.linspace(1.0, 0.0, r_out, dtype=np.float32))
+
+    if not applied:
+        return 0
+
+    sos = butter(4, [250.0, min(3600.0, file_sr * 0.45)], btype='bandpass', fs=file_sr, output='sos')
+    speech_band = sosfiltfilt(sos, data, axis=0).astype(np.float32)
+    non_speech = data - speech_band
+    # Suppress speech band by ~12 dB (0.25x) and gently duck overall bed by ~3 dB (0.70x) during dialogue.
+    m = mask[:, None]
+    suppressed = non_speech * (1.0 - 0.30 * m) + speech_band * (1.0 - 0.75 * m)
+    tmp = bg_path.with_suffix('.sup.wav')
+    sf.write(tmp, suppressed, file_sr, subtype='FLOAT')
+    tmp.replace(bg_path)
+    return applied
 
 
 def _concat_background(root: Path, stems_output: dict, dest: Path) -> tuple[int, float]:
@@ -76,6 +118,17 @@ def mix_audio(path: Path, context) -> dict:
     bg_full = mix_dir / 'background_full.wav'
     bg_sr, bg_duration = _concat_background(root, stems_output, bg_full)
 
+    # Suppress leaked original actor voice in background.wav during original dialogue intervals.
+    intervals = []
+    transcript_path = root / 'transcripts/transcript.json'
+    if transcript_path.is_file():
+        tr = json.loads(transcript_path.read_text(encoding='utf-8'))
+        intervals = [(float(s['start']), float(s['end'])) for s in tr.get('segments', []) if float(s['end']) > float(s['start'])]
+    if not intervals:
+        sm = json.loads(sync_manifest_path.read_text(encoding='utf-8'))
+        intervals = [(float(s['originalStart']), float(s['originalEnd'])) for s in sm.get('segments', [])]
+    suppressed_count = _suppress_dialogue_leakage(bg_full, bg_sr, intervals)
+
     # Measure raw dialogue vs background balance on active speech intervals.
     speech_raw, speech_sr = sf.read(speech_path, dtype='float32')
     if speech_raw.ndim > 1:
@@ -87,16 +140,16 @@ def mix_audio(path: Path, context) -> dict:
     bg_mono = bg_data.mean(axis=1)
     bg_rms_db = _rms_db(bg_mono)
 
-    # Determine subtle reverb based on emotion intensity/shouting cues if available.
+    # Apply subtle room reverb only for shouting; keep normal dialogue studio-clean.
     emotions_path = root / 'transcripts/emotions.json'
-    has_intense = False
+    has_shouting = False
     if emotions_path.is_file():
         emotions = json.loads(emotions_path.read_text(encoding='utf-8'))
-        has_intense = any(
-            p.get('intensity') == 'high' or 'shouting' in (p.get('delivery') or [])
+        has_shouting = any(
+            'shouting' in (p.get('delivery') or [])
             for p in emotions.get('performances', [])
         )
-    reverb_filter = 'aecho=0.8:0.88:24:0.12' if has_intense else 'aecho=0.8:0.85:18:0.07'
+    reverb_filter = ',aecho=0.8:0.85:18:0.06' if has_shouting else ''
 
     context.check_stop()
     context.report(40)
@@ -108,8 +161,9 @@ def mix_audio(path: Path, context) -> dict:
 
     filter_complex = (
         f'[0:a]aresample={bg_sr},aformat=channel_layouts=stereo,'
-        f'highpass=f=85,equalizer=f=3000:t=q:w=1.2:g=2.0,'
-        f'acompressor=threshold=-18dB:ratio=3:attack=15:release=180:makeup=2dB,'
+        f'highpass=f=100,agate=threshold=0.008:ratio=3:attack=5:release=120,'
+        f'equalizer=f=3000:t=q:w=1.2:g=1.5,'
+        f'acompressor=threshold=-18dB:ratio=3:attack=15:release=180:makeup=1.5dB'
         f'{reverb_filter},asplit=2[dlg_mix][dlg_sc];'
         f'[1:a]aresample={bg_sr},aformat=channel_layouts=stereo,volume={bg_trim_db}dB[bg_pre];'
         f'[bg_pre][dlg_sc]sidechaincompress=threshold=0.02:ratio=3.5:attack=40:release=350:level_sc=1[bg_ducked];'
@@ -174,6 +228,8 @@ def mix_audio(path: Path, context) -> dict:
         balanceStatus='ok' if balance_ok else 'review_recommended',
         reverbFilter=reverb_filter,
         loudnessTargetLufs=-16.0,
+        leakageSuppressionApplied=suppressed_count > 0,
+        suppressedIntervals=suppressed_count,
         backgroundDurationSeconds=round(bg_duration, 3),
     )
     tmp_manifest = mix_dir / 'manifest.tmp'

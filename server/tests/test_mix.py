@@ -67,6 +67,33 @@ def test_mix_audio_balances_normalizes_and_prevents_clipping(tmp_path):
     assert not (tmp_path / 'mix/background_full.wav').exists()
 
 
+def test_mix_audio_suppresses_speech_band_leakage_during_dialogue(tmp_path):
+    (tmp_path / 'input').mkdir()
+    video = tmp_path / 'input/video.mp4'
+    video.write_bytes(b'v')
+    (tmp_path / 'stems').mkdir()
+    (tmp_path / 'sync').mkdir()
+    (tmp_path / 'transcripts').mkdir()
+
+    _write_stereo(tmp_path / 'stems/part_000000_background.wav', 2.0, freq=1000.0, amp=0.12)
+    _write_mono(tmp_path / 'sync/dubbed_speech.wav', 2.0, amp=0.30)
+    (tmp_path / 'sync/manifest.json').write_text('{"segments": []}', encoding='utf-8')
+    (tmp_path / 'transcripts/transcript.json').write_text(
+        json.dumps({'segments': [{'id': 'seg_01', 'start': 0.3, 'end': 1.5, 'text': 'Hello'}]}),
+        encoding='utf-8',
+    )
+    ctx = SimpleNamespace(
+        doc={},
+        results={'separating_dialogue': {'output': {'parts': [{'dialogue': 'd0.wav', 'background': 'part_000000_background.wav'}]}}},
+        check_stop=lambda: None,
+        report=lambda pct, **kw: None,
+    )
+    mix_audio(video, ctx)
+    manifest = json.loads((tmp_path / 'mix/manifest.json').read_text(encoding='utf-8'))
+    assert manifest['leakageSuppressionApplied'] is True
+    assert manifest['suppressedIntervals'] == 1
+
+
 def test_mix_endpoints(client):
     main.app.state.jobs = mongomock.MongoClient(tz_aware=True).dubbing.jobs
     uid = client.post('/api/jobs', json={}).json()['jobId']

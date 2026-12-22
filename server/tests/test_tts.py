@@ -7,7 +7,7 @@ import pytest
 
 import main
 from app.services.gemini_client import AIError
-from app.services.tts import build_tts_prompt, decode_tts_audio, synthesize
+from app.services.tts import build_tts_payload, build_tts_prompt, decode_tts_audio, synthesize
 from test_api import client
 
 
@@ -105,7 +105,6 @@ def test_build_tts_prompt_includes_emotion_delivery_speed_and_pauses():
         'instruction': 'Qo‘rquv bilan shivirlab ayting.',
     }
     prompt = build_tts_prompt(seg, perf, age_group='child')
-    assert "DIRECTOR'S NOTES" in prompt
     assert 'word-by-word' in prompt.lower()
     assert 'child-like' in prompt.lower()
     assert 'Bu juda muhim gap.' in prompt
@@ -114,7 +113,16 @@ def test_build_tts_prompt_includes_emotion_delivery_speed_and_pauses():
     assert 'slowly' in prompt.lower()
     assert 'pause' in prompt.lower()
     assert 'sob' in prompt.lower()
-    assert '3.0 seconds' in prompt
+
+
+def test_build_tts_payload_separates_3x_from_25():
+    seg = {'id': 'seg_01', 'start': 0.0, 'end': 2.0, 'text': 'Salom dostim.'}
+    perf = {'events': [{'kind': 'pause', 'start': 0.0, 'end': 0.2}]}
+    p38, seed38 = build_tts_payload(seg, perf, 'Zephyr', 'gemini-3.8-flash-tts')
+    assert seed38 == '<short pause> Salom dostim.'
+    assert 'Speak clearly' not in p38['contents'][0]['parts'][0]['text']
+    p25, seed25 = build_tts_payload(seg, perf, 'Zephyr', 'gemini-2.5-flash-preview-tts')
+    assert 'Speak clearly' in seed25
 
 
 def test_decode_tts_audio_rejects_incomplete():

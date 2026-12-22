@@ -127,27 +127,57 @@ def build_tts_prompt(segment: dict, performance: dict | None, age_group: str = '
     seg_end = float(segment.get('end', seg_start + 1.0))
     target_dur = round(max(0.1, seg_end - seg_start), 2)
 
-    cues = [
-        "# DIRECTOR'S NOTES (Do NOT speak these notes aloud)",
-        'Language: Natural spoken Uzbek (Latin script) for expressive film dubbing.',
-        f'Style & Emotion: {EMOTION_HINTS.get(emotion, EMOTION_HINTS["neutral"])} (intensity: {intensity}).',
-        'Pace: ' + SPEED_HINTS.get(speed, SPEED_HINTS['normal']) + f' Target duration: ~{target_dur} seconds.',
-    ]
+    style_parts = ['Speak clearly and naturally in Uzbek (Latin script).']
+    if emotion != 'neutral' and emotion in EMOTION_HINTS:
+        style_parts.append(f'Tone: {EMOTION_HINTS[emotion]}.')
     if age_group == 'child':
-        cues.append('Voice age: bright, youthful, child-like tone (under 10 years old).')
+        style_parts.append('Use a young child-like voice.')
     elif age_group == 'senior':
-        cues.append('Voice age: mature, seasoned, elderly tone.')
+        style_parts.append('Use a mature elderly voice.')
     delivery_notes = [DELIVERY_HINTS[d] for d in delivery if d in DELIVERY_HINTS and DELIVERY_HINTS[d]]
     if delivery_notes:
-        cues.append('Vocal Delivery: ' + '; '.join(delivery_notes) + '.')
+        style_parts.append('Delivery: ' + ', '.join(delivery_notes) + '.')
+    if speed == 'slow':
+        style_parts.append('Speak slowly.')
+    elif speed == 'fast':
+        style_parts.append('Speak briskly.')
     event_note = _pause_guidance(events, seg_start, seg_end)
     if event_note:
-        cues.append('Pauses & Non-verbal Cues: ' + event_note + '.')
+        style_parts.append(event_note + '.')
     if instruction:
-        cues.append('Scene Direction: ' + instruction)
-    cues.append('#### TRANSCRIPT (Read ONLY this exact Uzbek text in the style above):')
-    cues.append(segment['text'].strip())
-    return '\n'.join(cues)
+        style_parts.append(instruction)
+    style_parts.append('Read ONLY this exact Uzbek text:\n' + segment['text'].strip())
+    return ' '.join(style_parts)
+
+
+def build_tts_payload(
+    segment: dict,
+    performance: dict | None,
+    voice: str,
+    model: str,
+    age_group: str = 'unknown',
+) -> tuple[dict, str]:
+    """Build model-appropriate TTS request payload (3.x pure text vs 2.5 prompt) and cache key seed."""
+    text = segment['text'].strip()
+    if '3.' in model:
+        events = (performance or {}).get('events') or []
+        seg_start = float(segment.get('start', 0.0))
+        seg_end = float(segment.get('end', seg_start + 1.0))
+        dur = max(0.1, seg_end - seg_start)
+        if any(e.get('kind') == 'pause' and (e.get('start', seg_start) - seg_start) / dur < 0.25 for e in events):
+            text = '<short pause> ' + text
+        prompt_seed = text
+    else:
+        prompt_seed = build_tts_prompt(segment, performance, age_group=age_group)
+
+    payload = {
+        'contents': [{'parts': [{'text': prompt_seed}]}],
+        'generationConfig': {
+            'responseModalities': ['AUDIO'],
+            'speechConfig': {'voiceConfig': {'prebuiltVoiceConfig': {'voiceName': voice}}},
+        },
+    }
+    return payload, prompt_seed
 
 
 def _resolve_voice(segment: dict, assignments: dict, default_model: str) -> tuple[str, str, str]:
@@ -245,11 +275,8 @@ def synthesize(path: Path, context) -> dict:
             raise ValueError(f'Unsafe segment ID: {seg_id}')
         speaker_id, voice, model = _resolve_voice(seg, assignments, default_model)
         age_group = (assignments.get(speaker_id) or {}).get('ageGroup', 'unknown')
-        prompt = build_tts_prompt(seg, emotions_by_id.get(seg_id), age_group=age_group)
-        gen_config = {
-            'responseModalities': ['AUDIO'],
-            'speechConfig': {'voiceConfig': {'prebuiltVoiceConfig': {'voiceName': voice}}},
-        }
+        payload, prompt = build_tts_payload(seg, emotions_by_id.get(seg_id), voice, model, age_group=age_group)
+        gen_config = payload['generationConfig']
         key = _cache_key(model, voice, seg['text'].strip(), prompt, gen_config)
         wav_path = output_dir / f'{seg_id}.wav'
         prev = previous_items.get(seg_id)
@@ -271,7 +298,6 @@ def synthesize(path: Path, context) -> dict:
                 ))
                 continue
 
-        payload = {'contents': [{'parts': [{'text': prompt}]}], 'generationConfig': gen_config}
         try:
             response = context.generate(root, model, payload)
             raw_wav, meta = decode_tts_audio(response)

@@ -10,11 +10,11 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.config import settings
 from app.services.gemini_client import AIError, response_schema
-from app.services.tts import SAFE_ID, build_tts_prompt, decode_tts_audio
+from app.services.tts import SAFE_ID, build_tts_payload, decode_tts_audio
 
 TARGET_SAMPLE_RATE = 24000
-MAX_NATURAL_TEMPO = 1.35
-HARD_MAX_TEMPO = 1.50
+MAX_NATURAL_TEMPO = 1.20
+HARD_MAX_TEMPO = 1.25
 SAME_SPEAKER_GAP = 0.03
 
 
@@ -104,13 +104,13 @@ def _refine_interval(files: list[tuple[Path, float, float]], orig_start: float, 
 
     onset = win_start + float(active[0]) * 0.01
     offset = win_start + float(active[-1]) * 0.01 + 0.02
-    refined_start = min(max(onset, orig_start - 0.30), orig_start + 0.45)
-    refined_end = min(max(offset, refined_start + 0.15, orig_end - 0.35), orig_end + 0.35)
+    refined_start = min(max(onset, orig_start - 0.12), orig_start + 0.15)
+    refined_end = min(max(offset, refined_start + 0.15, orig_end - 0.15), orig_end + 0.15)
     return round(refined_start, 3), round(refined_end, 3), True
 
 
 def _trim_edge_silence(wav_path: Path) -> None:
-    """Trim leading/trailing near-zero digital silence so dubbed speech starts cleanly on onset."""
+    """Trim only leading near-zero silence so speech starts on onset without cutting off endings."""
     data, sr = sf.read(wav_path, dtype='float32')
     if data.ndim > 1:
         data = data.mean(axis=1)
@@ -119,10 +119,9 @@ def _trim_edge_silence(wav_path: Path) -> None:
         return
     pad = int(round(0.015 * sr))
     start = max(0, int(active[0]) - pad)
-    end = min(len(data), int(active[-1]) + pad)
-    if start > 0 or end < len(data):
+    if start > 0:
         tmp = wav_path.with_suffix('.trim.wav')
-        sf.write(tmp, data[start:end], sr, subtype='PCM_16')
+        sf.write(tmp, data[start:], sr, subtype='PCM_16')
         tmp.replace(wav_path)
 
 
@@ -226,14 +225,7 @@ def _condense_and_resynthesize(
 
     updated_seg = {**seg, 'text': condensed.shortText.strip()}
     age_group = ((context.doc.get('voiceAssignments') or {}).get(tts_item.get('speakerId', '')) or {}).get('ageGroup', 'unknown')
-    tts_prompt = build_tts_prompt(updated_seg, perf, age_group=age_group)
-    tts_payload = {
-        'contents': [{'parts': [{'text': tts_prompt}]}],
-        'generationConfig': {
-            'responseModalities': ['AUDIO'],
-            'speechConfig': {'voiceConfig': {'prebuiltVoiceConfig': {'voiceName': voice}}},
-        },
-    }
+    tts_payload, _ = build_tts_payload(updated_seg, perf, voice, model_tts, age_group=age_group)
     tts_resp = context.generate(root, model_tts, tts_payload)
     raw_wav, meta = decode_tts_audio(tts_resp)
     tmp_wav = wav_path.with_suffix('.tmp')
@@ -290,6 +282,9 @@ def align_speech(path: Path, context) -> dict:
             raise ValueError(f'Invalid TTS file for {seg_id}')
 
         orig_start, orig_end, onset_refined = _refine_interval(dialogue_files, float(seg['start']), float(seg['end']))
+        next_seg = segments[index + 1] if index + 1 < len(segments) else None
+        if next_seg is not None and float(seg['end']) <= float(next_seg['start']) + 0.05:
+            orig_end = min(orig_end, max(orig_start + 0.15, float(next_seg['start']) - 0.04))
         slot_duration = max(0.1, orig_end - orig_start)
         tts_duration = float(sf.info(src_wav).duration)
         condensed = False
@@ -312,7 +307,7 @@ def align_speech(path: Path, context) -> dict:
         ratio = tts_duration / slot_duration
         tempo = 1.0
         needs_review = False
-        if ratio > 1.02:
+        if ratio > 1.08:
             tempo = min(ratio, HARD_MAX_TEMPO)
             if ratio > MAX_NATURAL_TEMPO:
                 needs_review = True

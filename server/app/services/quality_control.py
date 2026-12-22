@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.core.config import settings
 from app.services.gemini_client import response_schema
 from app.services.synchronization import MAX_NATURAL_TEMPO, time_stretch
-from app.services.tts import build_tts_prompt, decode_tts_audio
+from app.services.tts import build_tts_payload, decode_tts_audio
 
 
 class QualityControl(Protocol):
@@ -153,18 +153,12 @@ def _repair_segment(root: Path, context, seg: dict, perf: dict | None, voice: st
     sid = seg['id']
     tts_path = root / 'tts' / f'{sid}.wav'
     sync_path = root / 'sync/segments' / f'{sid}.wav'
-    base_prompt = build_tts_prompt(seg, perf, age_group=age_group)
-    fix_note = 'QC fix: pronounce every Uzbek word clearly and match the requested emotion naturally.'
-    if issues:
-        fix_note += ' Address: ' + '; '.join(issues[:3])
-    prompt = fix_note + '\n' + base_prompt
-    payload = {
-        'contents': [{'parts': [{'text': prompt}]}],
-        'generationConfig': {
-            'responseModalities': ['AUDIO'],
-            'speechConfig': {'voiceConfig': {'prebuiltVoiceConfig': {'voiceName': voice}}},
-        },
-    }
+    payload, _ = build_tts_payload(seg, perf, voice, model, age_group=age_group)
+    if '3.' not in model:
+        fix_note = 'QC fix: pronounce every Uzbek word clearly and match the requested emotion naturally.'
+        if issues:
+            fix_note += ' Address: ' + '; '.join(issues[:3])
+        payload['contents'][0]['parts'][0]['text'] = fix_note + '\n' + payload['contents'][0]['parts'][0]['text']
     resp = context.generate(root, model, payload)
     raw_wav, meta = decode_tts_audio(resp)
     tmp_tts = tts_path.with_suffix('.tmp')
