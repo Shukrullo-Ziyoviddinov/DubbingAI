@@ -1,9 +1,11 @@
+import Dropdown from './Dropdown'
+
+const languages = [{value:'auto',label:'Avtomatik aniqlash'}, {value:'en',label:'Inglizcha'},
+  {value:'ru',label:'Ruscha'}, {value:'tr',label:'Turkcha'}, {value:'ko',label:'Koreyscha'}]
+
 export default function LanguageSelector({value, onChange, locked}) {
   return <div className="languages">
-    <label>Original til<select disabled={locked} value={value} onChange={e=>onChange(e.target.value)}>
-      <option value="auto">Avtomatik aniqlash</option><option value="en">Inglizcha</option>
-      <option value="ru">Ruscha</option><option value="tr">Turkcha</option><option value="ko">Koreyscha</option>
-    </select></label>
-    <label>Tarjima tili<select disabled><option>O‘zbekcha</option></select></label>
+    <Dropdown label="Original til" options={languages} value={value} onChange={onChange} disabled={locked}/>
+    <Dropdown label="Tarjima tili" options={[{value:'uz',label:'O‘zbekcha'}]} value="uz"/>
   </div>
 }

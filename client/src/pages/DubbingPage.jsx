@@ -1,5 +1,7 @@
 import { useState } from 'react'
 import Header from '../components/Header'
+import Dropdown from '../components/Dropdown'
+import Sidebar from '../components/Sidebar'
 import VideoUpload from '../components/VideoUpload'
 import LanguageSelector from '../components/LanguageSelector'
 import DubbingProgress from '../components/DubbingProgress'
@@ -8,36 +10,65 @@ import DownloadResult from '../components/DownloadResult'
 import useDubbingJob from '../hooks/useDubbingJob'
 
 export default function DubbingPage() {
-  const {health, job, busy, error, change} = useDubbingJob()
+  const [page, setPage] = useState(()=>['subtitles','speech'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'dubbing')
+  const {health, job, busy, action, error, send, remove, sending, percent, cancel} = useDubbingJob()
   const [source, setSource] = useState('auto')
+  const [selection, setSelection] = useState(null)
+  const tracks = job?.video?.tracks ?? []
+  const track = (selection?.id === job?.jobId ? selection?.index : null) ??
+    job?.selectedTrack ?? tracks.find(t=>t.default)?.index ?? tracks[0]?.index
+  const current = tracks.find(t=>t.index === track)
+  const [file, setFile] = useState(null)
   const ready = health?.mongodb === 'connected'
+  const done = !!job?.inputFileKey
+  const active = ['queued','processing'].includes(job?.status)
+  const canStart = done && (['uploaded','failed','cancelled'].includes(job.status) ||
+    (job.status === 'ready' && (!job.transcript || track !== job.selectedTrack))) && job.video?.audioTracks > 0
   return <>
+    <Sidebar active={page} onChange={setPage}/>
+    <div className="workspace">
     <Header health={health}/>
-    <main>
-      <h1>Video dublaji</h1>
-      <p>Videoni tanlang va tarjima tilini belgilang.</p>
+    {page !== 'dubbing' && <main>
+      <section className="coming-soon"><span className="feature-tag">Tez kunda</span>
+        <h2>Bu vosita tayyorlanmoqda</h2><p>Funksiya mavjud bo‘lganda shu sahifadan foydalanasiz.</p>
+        <button onClick={()=>{setPage('dubbing');location.hash='dubbing'}}>Dublyajga qaytish</button>
+      </section></main>}
+    <main hidden={page !== 'dubbing'}>
       <div className="grid">
         <section>
-          <VideoUpload limit={health?.maxUploadSizeMB ?? 10000}/>
-          <LanguageSelector value={source} onChange={setSource} locked={!!job || busy}/>
-          <button disabled>Dublajni boshlash</button>
-          <p>Hozir video faqat qurilmangizda tanlanadi. Serverga yuklash va ovozlashtirish hali ulanmagan.</p>
+          <VideoUpload limit={health?.maxUploadSizeMB ?? 10000} file={done ? {name:job.originalFileName,size:job.video.sizeBytes} : file} setFile={setFile} locked={busy || done}/>
+          <LanguageSelector value={job?.sourceLanguage ?? source} onChange={setSource} locked={!!job || busy}/>
+          {done && current && <div className="track">
+            <Dropdown label="Original audio trek" disabled={busy || active} value={track}
+              onChange={index=>setSelection({id:job.jobId,index})}
+              options={tracks.map((t,i)=>({value:t.index,label:`${i+1}. ${t.language === 'und' ? 'Til noma’lum' : t.language} · ${t.layout} · ${t.codec.toUpperCase()}`}))}/>
+            <p>{current.channels} kanal · {current.sampleRate} Hz
+              {current.bitrate ? ' · '+Math.round(current.bitrate/1000)+' kb/s' : ''}</p>
+          </div>}
+          {sending ? <button onClick={cancel}>Yuklashni bekor qilish</button> :
+            !done && <button disabled={!ready || !file || busy}
+              onClick={()=>send({sourceLanguage:source,targetLanguage:'uz'}, file)}>
+              {busy?'Kuting…':job?'Qayta yuklash':'Videoni yuklash'}
+            </button>}
+          {job && !busy && !active && <button className="remove" onClick={remove}>Vazifa va fayllarni o‘chirish</button>}
+          {(error || job?.error) && <p role="alert">{error || job.error}</p>}
+          {!ready && <p>{health ? 'Video yuklash uchun MongoDB ulanishini sozlang.' : 'Serverga ulanish kutilmoqda.'}</p>}
         </section>
         <aside>
-          <h2>Jarayon</h2>
-          <DubbingProgress job={job}/>
+          <h2>{done ? 'Video tayyorlash' : 'Video yuklash'}</h2>
+          <DubbingProgress job={job} sending={sending} percent={percent}/>
           <CostSummary job={job}/>
-          <DownloadResult/>
-          <div className="test">
-            <b>Sinov vazifasi</b>
-            <p>{ready?'Faqat til sozlamalari MongoDB’da saqlanadi.':'Vazifa yaratish uchun server va MongoDB ulanishi kerak.'}</p>
-            <button disabled={busy || !ready} onClick={()=>change({sourceLanguage:source,targetLanguage:'uz'})}>
-              {busy?'Kuting…':job?'Vazifani o‘chirish':'Sinov vazifasini yaratish'}
-            </button>
-            {error && <p role="alert">{error}</p>}
-          </div>
+          {active && <button disabled={busy || job.cancelRequested} onClick={()=>action('cancel')}>
+            {job.cancelRequested ? 'To‘xtatilmoqda…' : 'Vazifani bekor qilish'}
+          </button>}
+          {canStart && <button disabled={busy || !ready} onClick={()=>action(track == null ? 'start' : 'start?track='+track)}>
+            {job.status === 'uploaded' || job.status === 'ready' ? 'Transkripsiyani boshlash' : 'Davom ettirish'}
+          </button>}
+          <p>Ovozlashtirish keyingi bosqichlarda ulanadi.</p>
+          <div className="test"><DownloadResult/></div>
         </aside>
       </div>
     </main>
+    </div>
   </>
 }

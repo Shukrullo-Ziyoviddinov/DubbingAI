@@ -1,0 +1,22 @@
+const items = [
+  {id:'dubbing', label:'Dublyaj', description:'Videoga yangi ovoz', icon:'M4 5h16v14H4z M9 5v14 M4 10h5 M4 14h5 M13 10l4 2-4 2z'},
+  {id:'subtitles', label:'Subtitr', description:'Video uchun matn', icon:'M3 6h18v12H3z M6 11h4 M6 14h4 M13 11h5 M13 14h5'},
+  {id:'speech', label:'Matndan ovoz', description:'Matnni ovozlashtirish', icon:'M7 4h10v10H7z M4 11v3a8 8 0 0 0 16 0v-3 M12 22v-4'}
+]
+
+export default function Sidebar({active, onChange}) {
+  return <aside className="sidebar">
+    <a href="#dubbing" className="brand" onClick={()=>onChange('dubbing')}>
+      <span className="logo" aria-hidden="true">{[9,18,26,15,7].map(h=><i key={h} style={{height:h}}/>)}</span>
+      <span>AI Dubbing</span>
+    </a>
+    <div className="nav-caption">ISH QUROLLARI</div>
+    <nav aria-label="Asosiy menyu">{items.map(item=><a key={item.id} href={'#'+item.id}
+      className={'nav-item '+(active===item.id?'selected':'')} aria-current={active===item.id?'page':undefined}
+      onClick={()=>onChange(item.id)}>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={item.icon}/></svg>
+      <span><b>{item.label}</b><span className="nav-description">{item.description}</span></span>
+    </a>)}</nav>
+    <div className="sidebar-footer"><span className="studio-dot"/> Shaxsiy ish maydoni</div>
+  </aside>
+}

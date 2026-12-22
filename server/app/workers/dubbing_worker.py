@@ -1,9 +1,114 @@
-from threading import BoundedSemaphore
-from app.core.config import settings
+"""One local consumer per server. Prepare the original audio for separation."""
+import asyncio
+import hashlib
+import time
+from app.services.audio_extraction import extract
+from app.services.separation_service import separate
+from app.services.transcription import transcribe
+from .pipeline import Pipeline, Stage, now
 
-# Single process. Dispatch heavy work outside the ASGI event loop in stage 3.
-slots = BoundedSemaphore(settings.max_concurrent_jobs)
+from pymongo import ReturnDocument
+from app.core.logging import log
+from app.services.cleanup_service import SCOPE
+
+BLOCK = 64 * 1024**2
 
 
-def run(job_id: str):
-    raise NotImplementedError("Dublaj jarayoni hali ulanmagan")
+def recover(jobs):
+    active = {**SCOPE, "status": "processing"}
+    jobs.update_many({**active, "cancelRequested": True}, {"$set": {
+        "status": "cancelled", "currentStage": "cancelled", "cancelRequested": False, "updatedAt": now()}})
+    jobs.update_many(active, {"$set": {"status": "queued", "currentStage": "queued", "updatedAt": now()}})
+
+
+def claim(jobs):
+    return jobs.find_one_and_update({**SCOPE, "status": "queued"},
+        {"$set": {"status": "processing", "currentStage": "preparing", "updatedAt": now()}},
+        sort=[("queuedAt", 1), ("_id", 1)], return_document=ReturnDocument.AFTER)
+
+
+def revision(path):
+    stat = path.stat()
+    return f"{stat.st_size}:{stat.st_mtime_ns}:{stat.st_ino}:{BLOCK}"
+
+
+def verify(path, context):
+    size = context.doc["video"]["sizeBytes"]
+    hashes = list(context.doc.get("blockHashes", []))
+    offset = min(size, len(hashes) * BLOCK)
+    context.report(offset * 100 // size)
+    with path.open("rb") as stream:
+        stream.seek(offset)
+        last = time.monotonic()
+        while offset < size:
+            digest = hashlib.sha256()
+            end = min(size, offset + BLOCK)
+            while offset < end:
+                context.check_stop()
+                data = stream.read(min(end - offset, 1024**2))
+                if not data:
+                    raise ValueError()
+                digest.update(data)
+                offset += len(data)
+                if time.monotonic() - last >= 1:
+                    context.report(offset * 100 // size)
+                    last = time.monotonic()
+            hashes.append(digest.hexdigest())
+            context.report(offset * 100 // size, blockHashes=hashes)
+    if revision(path) != context.doc["revision"]:
+        raise ValueError()
+    return {"bytes": size, "blocks": len(hashes)}
+
+
+def manifest(path, context):
+    doc = context.doc
+    checked = context.results["verifying"]["output"]
+    hashes = doc["blockHashes"]
+    if (revision(path) != doc["revision"] or not doc["video"]["audioTracks"]
+            or len(hashes) != (checked["bytes"] + BLOCK - 1) // BLOCK):
+        raise ValueError()
+    digest = hashlib.sha256(b"".join(bytes.fromhex(h) for h in hashes))
+    return {"input": doc["inputFileKey"], "video": doc["video"], "blockSize": BLOCK,
+            "blockListSha256": digest.hexdigest()}
+
+
+PREPARATION = (Stage("verifying", verify, weight=99), Stage("manifest", manifest))
+STAGES = (*PREPARATION, Stage("extracting_audio", extract, weight=400),
+          Stage("separating_dialogue", separate, weight=1500),
+          Stage("transcribing", transcribe, weight=500))
+
+
+def process(jobs, store, doc, stop):
+    def prepare():
+        key = doc["inputFileKey"]
+        if key not in {f"input/video.{ext}" for ext in ("mov", "mp4", "webm", "mkv")}:
+            raise ValueError()
+        path = store.path(doc["jobId"]) / key
+        if path.resolve() != path or not path.is_file():
+            raise ValueError()
+        if not path.stat().st_size or path.stat().st_size != doc["video"]["sizeBytes"]:
+            raise ValueError()
+        return path, revision(path)
+
+    Pipeline(jobs, doc, stop, STAGES).run(prepare)
+
+
+async def consume(jobs, store, stop, wake):
+    needs_recovery = True
+    while not stop.is_set():
+        wake.clear()
+        try:
+            if needs_recovery:
+                await asyncio.to_thread(recover, jobs)
+                needs_recovery = False
+            doc = await asyncio.to_thread(claim, jobs)
+            if doc:
+                await asyncio.to_thread(process, jobs, store, doc, stop)
+                continue
+        except Exception as exc:
+            needs_recovery = True
+            log.warning("Worker %s", type(exc).__name__)
+        try:
+            await asyncio.wait_for(wake.wait(), timeout=15)
+        except TimeoutError:
+            pass

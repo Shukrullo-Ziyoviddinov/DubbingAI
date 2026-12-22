@@ -1,8 +1,133 @@
-from pathlib import Path
-from typing import Protocol
+"""Bounded audio transcription with global timestamps and structural QC."""
+import base64
+import io
+import json
+from collections import Counter
+from math import gcd
+
+import numpy as np
+import soundfile as sf
+from scipy.signal import resample_poly
+from pydantic import BaseModel, Field, ConfigDict
+from app.core.config import settings
+
+WINDOW = 60
+CONTEXT = 2
 
 
-class Transcription(Protocol):
-    def transcribe(self, workspace: Path, manifest: Path) -> Path:
-        """Return the updated job manifest path after this stage."""
-        ...
+class Segment(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    start: float = Field(ge=0, allow_inf_nan=False)
+    end: float = Field(gt=0, allow_inf_nan=False)
+    text: str = Field(min_length=1, max_length=10000)
+    language: str = Field(min_length=2, max_length=30)
+    uncertain: bool
+
+
+class Transcript(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    language: str
+    segments: list[Segment] = Field(max_length=500)
+
+
+def parse_response(response, duration):
+    candidates = response.get('candidates', [])
+    if not candidates or candidates[0].get('finishReason') != 'STOP':
+        raise ValueError('Incomplete or blocked transcription')
+    parts = candidates[0].get('content', {}).get('parts', [])
+    result = Transcript.model_validate_json(''.join(p.get('text','') for p in parts if not p.get('thought')))
+    for segment in result.segments:
+        if segment.end <= segment.start or segment.end > duration + .1 or not segment.text.strip():
+            raise ValueError('Invalid transcription timestamps')
+    result.segments.sort(key=lambda s: (s.start, s.end))
+    return result
+
+
+def gaps(segments, duration):
+    intervals = []
+    cursor = 0.0
+    for segment in sorted(segments, key=lambda s: s['start']):
+        if segment['start'] - cursor >= .3:
+            intervals.append(dict(start=round(cursor,3), end=segment['start']))
+        cursor = max(cursor, segment['end'])
+    if duration - cursor >= .3:
+        intervals.append(dict(start=round(cursor,3), end=round(duration,3)))
+    return intervals
+
+
+def transcribe(path, context):
+    root = path.parent.parent
+    target = root/'transcripts'
+    target.mkdir(exist_ok=True)
+    if target.resolve() != target or target.is_junction():
+        raise ValueError('Invalid transcript directory')
+    source = context.results['separating_dialogue']['output']
+    segments, warnings = [], []
+    offset = 0.0
+    chunk_count = 0
+    model = settings.gemini_transcription_model
+    for part_no, part in enumerate(source['parts']):
+        name = part['dialogue']
+        if '/' in name or '\\' in name:
+            raise ValueError('Invalid stem filename')
+        with sf.SoundFile(root/'stems'/name) as audio:
+            duration = audio.frames/audio.samplerate
+            hop = WINDOW * audio.samplerate
+            for start in range(0, audio.frames, hop):
+                context.check_stop()
+                context.report(int(100*(part_no+start/audio.frames)/len(source['parts'])))
+                left = max(0,start-CONTEXT*audio.samplerate)
+                right = min(audio.frames,start+hop+CONTEXT*audio.samplerate)
+                audio.seek(left)
+                data = audio.read(right-left,dtype='float32',always_2d=True).mean(axis=1)
+                if not np.isfinite(data).all():
+                    raise ValueError('Invalid input audio')
+                # Only exact digital silence is skipped without a speech model.
+                if np.max(np.abs(data)) == 0:
+                    continue
+                factor = gcd(16000,audio.samplerate)
+                data = resample_poly(data,16000//factor,audio.samplerate//factor)
+                buffer = io.BytesIO()
+                sf.write(buffer,data,16000,format='WAV',subtype='PCM_16')
+                prompt = ('Transcribe audible speech verbatim in its original language. Do not translate. '
+                    'Ignore music and effects. Never invent speech. Return empty segments for no speech. '
+                    'Split into short utterances. Numeric start/end are seconds relative to this clip, '
+                    'not the whole movie. Mark uncertain words/utterances uncertain=true. '
+                    'language must be a BCP-47 language code, or und if unknown. '
+                    f'Language hint: {context.doc.get("sourceLanguage","auto")}. Clip duration: {(right-left)/audio.samplerate:.3f}s.')
+                payload = {'contents':[{'role':'user','parts':[{'text':prompt},
+                    {'inlineData':{'mimeType':'audio/wav','data':base64.b64encode(buffer.getvalue()).decode()}}]}],
+                    'generationConfig':{'responseMimeType':'application/json',
+                        'responseJsonSchema':Transcript.model_json_schema(), 'temperature':0}}
+                response = context.generate(root,model,payload,audio_seconds=len(data)/16000)
+                result = parse_response(response,(right-left)/audio.samplerate)
+                for seg in result.segments:
+                    a,b = left/audio.samplerate+seg.start,left/audio.samplerate+seg.end
+                    midpoint = (a+b)/2
+                    if not start/audio.samplerate <= midpoint < min(duration,(start+hop)/audio.samplerate):
+                        continue
+                    item = seg.model_dump()
+                    item.update(start=round(offset+a,3),end=round(offset+min(b,duration),3))
+                    segments.append(item)
+                chunk_count += 1
+            offset += duration
+    segments.sort(key=lambda s:(s['start'],s['end']))
+    unique = []
+    for item in segments:
+        if unique and item['text'].casefold().strip() == unique[-1]['text'].casefold().strip() and item['start'] < unique[-1]['end']:
+            continue
+        if unique and item['start'] < unique[-1]['end']:
+            warnings.append('overlapping_utterances')
+        unique.append(dict(id=f'seg_{len(unique)+1:06d}',**item))
+    languages = Counter(s['language'] for s in unique)
+    result = dict(language=languages.most_common(1)[0][0] if languages else 'und',
+        durationSeconds=round(offset,3),segments=unique,
+        noDialogueIntervals=gaps(unique,offset),
+        quality=dict(structuralChecksPassed=True,manualReviewRequired=True,
+                     uncertainSegments=sum(s['uncertain'] for s in unique),warnings=sorted(set(warnings))),
+        note='Gaps indicate no transcribed speech, not verified acoustic silence.', model=model)
+    temporary = target/'transcript.tmp'
+    temporary.write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')
+    temporary.replace(target/'transcript.json')
+    return dict(file='transcripts/transcript.json',segmentCount=len(unique),language=result['language'],
+                durationSeconds=result['durationSeconds'],quality=result['quality'],chunks=chunk_count)

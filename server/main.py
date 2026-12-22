@@ -1,18 +1,19 @@
 import asyncio
 from contextlib import asynccontextmanager
 import uvicorn
+from app.workers.dubbing_worker import consume
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from pymongo.errors import PyMongoError
 from botocore.exceptions import BotoCoreError, ClientError
-from app.api import health, jobs
+from app.api import health, jobs, upload
 from app.core.config import settings, ROOT
 from app.core.database import connect
 from app.core.exceptions import invalid, unavailable
 from app.core.logging import log
 from app.services.storage_service import storage
-from app.services.cleanup_service import sweep
+from app.services.cleanup_service import sweep, recover_uploads
 
 
 async def cleanup(app, stop):
@@ -35,13 +36,19 @@ async def lifespan(app):
     for path in [settings.temp_dir, settings.model_dir]:
         (ROOT / path).mkdir(exist_ok=True, parents=True)
     await asyncio.to_thread(connect, app)
+    if app.state.jobs is not None:
+        await asyncio.to_thread(recover_uploads, app.state.jobs, app.state.store)
     stop = asyncio.Event()
-    task = asyncio.create_task(cleanup(app, stop))
+    app.state.wake = asyncio.Event()
+    tasks = [asyncio.create_task(cleanup(app, stop))]
+    if app.state.jobs is not None and settings.storage_provider == "local":
+        tasks.append(asyncio.create_task(consume(app.state.jobs, app.state.store, stop, app.state.wake)))
     try:
         yield
     finally:
         stop.set()
-        await task
+        app.state.wake.set()
+        await asyncio.gather(*tasks)
         if app.state.client is not None:
             await asyncio.to_thread(app.state.client.close)
 
@@ -54,6 +61,7 @@ for error in (PyMongoError, OSError, BotoCoreError, ClientError):
 app.add_exception_handler(RequestValidationError, invalid)
 app.include_router(health.router)
 app.include_router(jobs.router)
+app.include_router(upload.router)
 
 if __name__ == "__main__":
     uvicorn.run(app, host=settings.app_host, port=settings.app_port)

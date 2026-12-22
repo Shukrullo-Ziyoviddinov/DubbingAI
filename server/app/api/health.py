@@ -22,3 +22,12 @@ def health(request: Request) -> Health:
 
 if settings.app_env == "development":
     router.get("/system/info")(system_info)
+
+    @router.get('/ai/status')
+    def ai_status():
+        from app.services.gemini_client import prices
+        return dict(provider='gemini', configured=bool(settings.gemini_api_key.get_secret_value()),
+                    models=dict(transcription=settings.gemini_transcription_model,
+                                analysis=settings.gemini_analysis_model, tts=settings.gemini_tts_model,
+                                translation=settings.gemini_translation_model, qc=settings.gemini_qc_model),
+                    pricing=prices())

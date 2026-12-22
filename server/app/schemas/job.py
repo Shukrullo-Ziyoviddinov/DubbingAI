@@ -11,10 +11,40 @@ class JobInput(BaseModel):
     targetLanguage: str = Field("uz", pattern="^[a-z]{2}$")
 
 
+class AudioTrack(BaseModel):
+    index: int
+    language: str
+    codec: str
+    channels: int
+    layout: str
+    sampleRate: int
+    bitrate: int | None = None
+    default: bool = False
+
+
+class VideoInfo(BaseModel):
+    width: int
+    height: int
+    codec: str
+    audioTracks: int
+    tracks: list[AudioTrack] = Field(default_factory=list)
+    sizeBytes: int
+
+
 class Job(JobInput):
+    video: VideoInfo | None = None
+    selectedTrack: int | None = None
+    audio: dict | None = None
+    stems: dict | None = None
+    transcript: dict | None = None
     jobId: str
-    status: Literal["created","uploading","uploaded","queued","processing","completed","failed","cancelled","expired"] = "created"
+    status: Literal["created","uploading","uploaded","queued","processing","ready","completed","failed","cancelled","expired"] = "created"
+    cancelRequested: bool = False
+    queuedAt: datetime | None = None
     progress: int = Field(0, ge=0, le=100)
+    stageProgress: int = Field(0, ge=0, le=100)
+    attempt: int = 0
+    retryAt: datetime | None = None
     currentStage: str = "created"
     originalFileName: str = ""
     inputFileKey: str | None = None
@@ -22,6 +52,10 @@ class Job(JobInput):
     durationSeconds: float = 0
     estimatedCost: float | None = None
     actualCost: float | None = None
+    knownCost: float = 0
+    costComplete: bool = False
+    audioSeconds: float = 0
+    requests: int = 0
     error: str | None = None
     createdAt: datetime
     updatedAt: datetime

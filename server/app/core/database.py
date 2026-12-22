@@ -15,6 +15,7 @@ def connect(app):
         jobs = client[settings.mongodb_database][settings.mongodb_jobs_collection]
         jobs.database.command("ping")
         jobs.create_index("jobId", unique=True, sparse=True)
+        jobs.create_index([("ownerApp", 1), ("provider", 1), ("status", 1), ("queuedAt", 1)])
         jobs.create_index("purgeAt", expireAfterSeconds=0)
         app.state.jobs = jobs
         app.state.client = client
