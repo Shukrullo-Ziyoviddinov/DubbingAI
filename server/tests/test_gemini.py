@@ -26,7 +26,8 @@ def test_price_and_cache(tmp_path, monkeypatch):
         result=client.generate(MODEL,PAYLOAD,estimated_usage={'input':1000,'output':250},audio_seconds=30)
         assert client.generate(MODEL,PAYLOAD)==result
         assert len(calls)==1
-        assert client.summary()['actualCost']==pytest.approx(.000898)
+        assert client.summary()['tariffEquivalentCost']==pytest.approx(.000898)
+        assert client.summary()['actualCost'] is None
         assert client.summary()['audioSeconds']==30
     finally: client.close()
     client=gateway(tmp_path,monkeypatch,handler)

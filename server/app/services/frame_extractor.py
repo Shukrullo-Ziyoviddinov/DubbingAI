@@ -1,8 +1,129 @@
-from pathlib import Path
-from typing import Protocol
+"""Local scene detection and bounded dialogue-aware image selection."""
+import json
+import math
+import shutil
+from uuid import uuid4
+
+from app.core.config import settings
 
 
-class FrameExtractor(Protocol):
-    def select_frames(self, workspace: Path, manifest: Path) -> Path:
-        """Return the updated job manifest path after this stage."""
-        ...
+def difference_hash(frame):
+    import cv2
+    gray=cv2.cvtColor(cv2.resize(frame,(9,8)),cv2.COLOR_BGR2GRAY)
+    result=0
+    for value in (gray[:,1:]>gray[:,:-1]).flat:
+        result=(result<<1)|int(value)
+    return result
+
+
+def candidates(scenes,segments,limit):
+    chosen=[]
+    for start,end in scenes:
+        matches=[s for s in segments if s['start']<end and s['end']>start]
+        if matches:
+            # First and last utterance supply context while bounding images per shot.
+            for seg in (matches[0],matches[-1]):
+                timestamp=(max(start,seg['start'])+min(end,seg['end']))/2
+                if not chosen or abs(chosen[-1]['time']-timestamp)>.1:
+                    chosen.append(dict(time=timestamp,reason='dialogue',segmentIds=[seg['id']]))
+        elif end>start:
+            chosen.append(dict(time=(start+end)/2,reason='scene',segmentIds=[]))
+    preferred=[c for c in chosen if c['reason']=='dialogue']
+    others=[c for c in chosen if c['reason']=='scene']
+    # Reserve the budget for dialogue, then spread remaining context evenly.
+    selected=[]
+    for group in (preferred,others):
+        count=min(len(group),limit-len(selected))
+        if count:
+            selected.extend(group[min(len(group)-1,int(i*len(group)/count))] for i in range(count))
+    return sorted(selected,key=lambda c:c['time']),len(chosen)
+
+
+def extract_frames(path,context):
+    import cv2
+    from scenedetect import ContentDetector, FrameTimecode
+    root=path.parent.parent
+    directory=root/'frames'
+    directory.mkdir(exist_ok=True)
+    if directory.resolve()!=directory or directory.is_junction():
+        raise ValueError('Invalid frame directory')
+    transcript=json.loads((root/'transcripts/transcript.json').read_text(encoding='utf-8'))
+    capture=cv2.VideoCapture(str(path))
+    output=directory/('images-'+uuid4().hex)
+    output.mkdir()
+    committed=False
+    try:
+        fps=capture.get(cv2.CAP_PROP_FPS)
+        total=int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
+        if not capture.isOpened() or not math.isfinite(fps) or fps<=0 or total<=0:
+            raise ValueError('Video cannot be decoded')
+        duration=total/fps
+        detector=ContentDetector(threshold=settings.scene_threshold,min_scene_len=max(1,int(fps*.5)))
+        cuts=[0]
+        count=0
+        while True:
+            context.check_stop()
+            ok,frame=capture.read()
+            if not ok:
+                break
+            height,width=frame.shape[:2]
+            small=cv2.resize(frame,(320,max(1,round(height*320/width))))
+            cuts.extend(c.frame_num for c in detector.process_frame(FrameTimecode(count,fps),small))
+            count+=1
+            if count%max(1,int(fps))==0:
+                context.report(min(69,int(70*count/total)))
+        cuts.extend(c.frame_num for c in detector.post_process(FrameTimecode(count,fps)))
+        if count < total-2:
+            raise ValueError('Video decoding stopped early')
+        cuts=sorted(set([c for c in cuts if 0<=c<count]+[count]))
+        scenes=[(a/fps,b/fps) for a,b in zip(cuts,cuts[1:])]
+        selected,available=candidates(scenes,transcript['segments'],settings.max_analysis_frames)
+        saved=[]
+        for index,item in enumerate(selected):
+            context.check_stop()
+            context.report(70+int(29*index/max(1,len(selected))))
+            frame_number=min(count-1,round(item['time']*fps))
+            capture.set(cv2.CAP_PROP_POS_FRAMES,frame_number)
+            ok,frame=capture.read()
+            if not ok:
+                raise ValueError('Candidate frame missing')
+            signature=difference_hash(frame)
+            mean_color=[float(v) for v in cv2.mean(frame)[:3]]
+            duplicate=next((s for s in saved if (signature^int(s['hash'],16)).bit_count()<=4
+                            and sum(abs(a-b) for a,b in zip(mean_color,s['meanColor']))/3<12),None)
+            if duplicate:
+                duplicate['references'].append(item)
+                continue
+            height,width=frame.shape[:2]
+            scale=min(1,settings.frame_max_dimension/max(height,width))
+            frame=cv2.resize(frame,(max(1,round(width*scale)),max(1,round(height*scale))))
+            quality=82
+            while True:
+                ok,encoded=cv2.imencode('.jpg',frame,[cv2.IMWRITE_JPEG_QUALITY,quality])
+                if not ok:
+                    raise ValueError('JPEG encoding failed')
+                if len(encoded)<=settings.frame_max_bytes:
+                    break
+                if quality>45:
+                    quality-=10
+                else:
+                    frame=cv2.resize(frame,(max(1,frame.shape[1]*3//4),max(1,frame.shape[0]*3//4)))
+            name=f'frame_{len(saved)+1:04d}.jpg'
+            (output/name).write_bytes(encoded.tobytes())
+            saved.append(dict(file=f'frames/{output.name}/{name}',time=round(frame_number/fps,3),
+                width=frame.shape[1],height=frame.shape[0],bytes=len(encoded),
+                hash=f'{signature:016x}',meanColor=mean_color,references=[item]))
+        manifest=dict(frames=saved,sceneCount=len(scenes),scenes=[dict(start=a,end=b) for a,b in scenes],
+            candidates=available,selected=len(selected),frameCount=len(saved),durationSeconds=duration,
+            droppedByBudget=max(0,available-len(selected)),maxFrames=settings.max_analysis_frames,
+            method='scenedetect-content-dhash',timing='OpenCV frame index / FPS; approximate for VFR')
+        temporary=directory/'manifest.tmp'
+        temporary.write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding='utf-8')
+        temporary.replace(directory/'manifest.json')
+        committed=True
+        return dict(file='frames/manifest.json',frameCount=len(saved),sceneCount=len(scenes),
+                    candidates=available,droppedByBudget=manifest['droppedByBudget'])
+    finally:
+        capture.release()
+        if not committed:
+            shutil.rmtree(output)

@@ -5,6 +5,16 @@ import time
 from app.services.audio_extraction import extract
 from app.services.separation_service import separate
 from app.services.transcription import transcribe
+from app.services.speaker_detection import detect
+from app.services.frame_extractor import extract_frames
+from app.services.emotion_analysis import analyze
+from app.services.translation import translate
+from app.services.voice_manager import assign
+from app.services.tts import synthesize
+from app.services.synchronization import align_speech
+from app.services.audio_mixer import mix_audio
+from app.services.quality_control import check_quality
+from app.services.video_export import export_video
 from .pipeline import Pipeline, Stage, now
 
 from pymongo import ReturnDocument
@@ -75,7 +85,12 @@ def manifest(path, context):
 PREPARATION = (Stage("verifying", verify, weight=99), Stage("manifest", manifest))
 STAGES = (*PREPARATION, Stage("extracting_audio", extract, weight=400),
           Stage("separating_dialogue", separate, weight=1500),
-          Stage("transcribing", transcribe, weight=500))
+          Stage("transcribing", transcribe, weight=500), Stage('extracting_frames',extract_frames,weight=300),
+          Stage('detecting_speakers',detect,weight=500),Stage('analyzing_emotions',analyze,weight=500),
+          Stage('translating',translate,weight=500),Stage('assigning_voices',assign,weight=100),
+          Stage('synthesizing_tts',synthesize,weight=800),Stage('synchronizing_audio',align_speech,weight=500),
+          Stage('mixing_audio',mix_audio,weight=400),Stage('checking_quality',check_quality,weight=400),
+          Stage('exporting_video',export_video,weight=300))
 
 
 def process(jobs, store, doc, stop):
@@ -84,6 +99,9 @@ def process(jobs, store, doc, stop):
         if key not in {f"input/video.{ext}" for ext in ("mov", "mp4", "webm", "mkv")}:
             raise ValueError()
         path = store.path(doc["jobId"]) / key
+        if not path.is_file() and hasattr(store, "download_file"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            store.download_file(doc["jobId"], key, path)
         if path.resolve() != path or not path.is_file():
             raise ValueError()
         if not path.stat().st_size or path.stat().st_size != doc["video"]["sizeBytes"]:

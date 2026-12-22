@@ -1,8 +1,332 @@
+"""Per-segment Uzbek Gemini Flash TTS synthesis with emotion/pace prompts and audio cache."""
+import base64
+import hashlib
+import io
+import json
+import re
+import wave
 from pathlib import Path
 from typing import Protocol
+
+from app.core.config import settings
+from app.services.gemini_client import AIError
+
+SAFE_ID = re.compile(r'^[A-Za-z0-9._-]+$')
+
+EMOTION_HINTS = {
+    'neutral': 'calm, natural conversational tone',
+    'happy': 'warm, cheerful, smiling tone',
+    'fear': 'tense, anxious, slightly trembling voice',
+    'anger': 'sharp, firm, angry tone',
+    'surprise': 'startled, expressive, surprised tone',
+    'sadness': 'sorrowful, heavy, subdued tone',
+    'sarcasm': 'dry, ironic, subtly mocking tone',
+    'excitement': 'energetic, enthusiastic, animated tone',
+    'unclear': 'natural balanced tone',
+}
+
+DELIVERY_HINTS = {
+    'normal': '',
+    'laughing': 'speak with natural light laughter or chuckle in the voice',
+    'crying': 'speak with tearful, choked, crying emotion',
+    'shouting': 'speak loudly with raised, shouting projection',
+    'whispering': 'speak softly in a quiet whisper',
+    'breathy': 'speak with an airy, breathy vocal quality',
+}
+
+SPEED_HINTS = {
+    'slow': 'Speak slowly and deliberately.',
+    'normal': 'Speak at a natural conversational pace.',
+    'fast': 'Speak briskly and energetically.',
+    'variable': 'Vary the speaking pace naturally according to the emotion.',
+    'unclear': 'Speak at a natural conversational pace.',
+}
 
 
 class Tts(Protocol):
     def synthesize(self, workspace: Path, manifest: Path) -> Path:
         """Return the updated job manifest path after this stage."""
         ...
+
+
+def decode_tts_audio(response: dict) -> tuple[bytes, dict]:
+    """Decode Gemini TTS inlineData into validated 24 kHz mono WAV bytes and metadata."""
+    candidate = response.get('candidates', [{}])[0]
+    if candidate.get('finishReason') != 'STOP':
+        raise ValueError('Incomplete TTS response')
+    parts = candidate.get('content', {}).get('parts', [])
+    inline = next((p['inlineData'] for p in parts if 'inlineData' in p), None)
+    if not inline or 'data' not in inline:
+        raise ValueError('Missing TTS audio payload')
+    raw = base64.b64decode(inline['data'], validate=True)
+    mime = inline.get('mimeType', '')
+    if mime.startswith('audio/L16') or mime.startswith('audio/pcm'):
+        rate = 24000
+        for item in mime.split(';')[1:]:
+            if item.strip().startswith('rate='):
+                rate = int(item.strip().split('=')[1])
+        if rate != 24000 or not raw or len(raw) % 2:
+            raise ValueError('Unexpected PCM output')
+        buffer = io.BytesIO()
+        with wave.open(buffer, 'wb') as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(rate)
+            wav.writeframes(raw)
+        raw = buffer.getvalue()
+    elif not mime.startswith('audio/wav'):
+        raise ValueError('Unsupported TTS audio format')
+    with wave.open(io.BytesIO(raw), 'rb') as wav:
+        frames = wav.getnframes()
+        channels = wav.getnchannels()
+        sample_rate = wav.getframerate()
+        if not frames or channels != 1:
+            raise ValueError('Invalid WAV sample')
+    meta = dict(
+        sampleRate=sample_rate,
+        channels=channels,
+        frames=frames,
+        durationSeconds=round(frames / sample_rate, 3),
+    )
+    return raw, meta
+
+
+def _pause_guidance(events: list[dict], seg_start: float, seg_end: float) -> str:
+    duration = max(0.1, seg_end - seg_start)
+    notes = []
+    for ev in events:
+        kind = ev.get('kind')
+        if kind not in ('pause', 'breath', 'laugh', 'sob'):
+            continue
+        rel = max(0.0, ev.get('start', seg_start) - seg_start)
+        ev_dur = round(max(0.05, ev.get('end', seg_start) - ev.get('start', seg_start)), 2)
+        ratio = rel / duration
+        pos = 'at the start' if ratio < 0.25 else ('near the end' if ratio > 0.75 else 'mid-sentence')
+        if kind == 'pause':
+            notes.append(f'include a brief {ev_dur}s pause {pos}')
+        elif kind == 'breath':
+            notes.append(f'take a natural breath {pos}')
+        elif kind == 'laugh':
+            notes.append(f'add a brief natural laugh {pos}')
+        elif kind == 'sob':
+            notes.append(f'add a brief tearful sob {pos}')
+    return '; '.join(notes[:5])
+
+
+def build_tts_prompt(segment: dict, performance: dict | None) -> str:
+    """Build Uzbek dubbing TTS prompt with emotion, delivery, speed, and pause cues."""
+    perf = performance or {}
+    emotion = perf.get('emotion', 'neutral')
+    delivery = [d for d in perf.get('delivery', ['normal']) if d != 'normal']
+    speed = perf.get('speed', 'normal')
+    intensity = perf.get('intensity', 'medium')
+    instruction = (perf.get('instruction') or '').strip()
+    events = perf.get('events') or []
+    seg_start = float(segment.get('start', 0.0))
+    seg_end = float(segment.get('end', seg_start + 1.0))
+    target_dur = round(max(0.1, seg_end - seg_start), 2)
+
+    cues = [
+        'Speak naturally in Uzbek (Latin script) for film dubbing.',
+        'Read ONLY the exact dialogue text below without adding extra words or sound labels.',
+        f'Emotional tone: {EMOTION_HINTS.get(emotion, EMOTION_HINTS["neutral"])} (intensity: {intensity}).',
+        SPEED_HINTS.get(speed, SPEED_HINTS['normal']),
+        f'Target duration: around {target_dur} seconds.',
+    ]
+    delivery_notes = [DELIVERY_HINTS[d] for d in delivery if d in DELIVERY_HINTS and DELIVERY_HINTS[d]]
+    if delivery_notes:
+        cues.append('Vocal delivery: ' + '; '.join(delivery_notes) + '.')
+    event_note = _pause_guidance(events, seg_start, seg_end)
+    if event_note:
+        cues.append('Timing & non-verbal cues: ' + event_note + '.')
+    if instruction:
+        cues.append('Performance note: ' + instruction)
+    cues.append('Dialogue to speak:\n' + segment['text'].strip())
+    return '\n'.join(cues)
+
+
+def _resolve_voice(segment: dict, assignments: dict, default_model: str) -> tuple[str, str, str]:
+    speaker_ids = segment.get('speakerIds') or []
+    for sid in speaker_ids:
+        if sid in assignments:
+            entry = assignments[sid]
+            return sid, entry['voice'], entry.get('model') or default_model
+    if 'UNKNOWN' in assignments:
+        entry = assignments['UNKNOWN']
+        return 'UNKNOWN', entry['voice'], entry.get('model') or default_model
+    if assignments:
+        first_id, entry = next(iter(assignments.items()))
+        return first_id, entry['voice'], entry.get('model') or default_model
+    return 'UNKNOWN', 'Charon', default_model
+
+
+def _cache_key(model: str, voice: str, text: str, prompt: str, gen_config: dict) -> str:
+    body = json.dumps(
+        dict(model=model, voice=voice, text=text, prompt=prompt, generationConfig=gen_config),
+        sort_keys=True,
+        separators=(',', ':'),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(body.encode('utf-8')).hexdigest()
+
+
+def _valid_cached_wav(wav_path: Path) -> dict | None:
+    if not wav_path.is_file() or wav_path.resolve() != wav_path:
+        return None
+    try:
+        with wave.open(str(wav_path), 'rb') as wav:
+            frames = wav.getnframes()
+            channels = wav.getnchannels()
+            sample_rate = wav.getframerate()
+            if not frames or channels != 1:
+                return None
+            return dict(
+                sampleRate=sample_rate,
+                channels=channels,
+                frames=frames,
+                durationSeconds=round(frames / sample_rate, 3),
+            )
+    except Exception:
+        return None
+
+
+def _write_manifest(output_dir: Path, payload: dict) -> None:
+    tmp = output_dir / 'manifest.tmp'
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+    tmp.replace(output_dir / 'manifest.json')
+
+
+def synthesize(path: Path, context) -> dict:
+    """Synthesize per-segment Uzbek dubbing audio using Gemini Flash TTS."""
+    root = path.parent.parent
+    translation_path = root / 'translated/dialogue_uz.json'
+    if not translation_path.is_file():
+        raise ValueError('Translated dialogue not found')
+    translation = json.loads(translation_path.read_text(encoding='utf-8'))
+    segments = translation.get('segments', [])
+
+    emotions_path = root / 'transcripts/emotions.json'
+    emotions_by_id = {}
+    if emotions_path.is_file():
+        emotions_data = json.loads(emotions_path.read_text(encoding='utf-8'))
+        emotions_by_id = {p['segmentId']: p for p in emotions_data.get('performances', [])}
+
+    output_dir = root / 'tts'
+    output_dir.mkdir(exist_ok=True)
+    if output_dir.resolve() != output_dir or output_dir.is_junction():
+        raise ValueError('Invalid TTS output directory')
+
+    manifest_path = output_dir / 'manifest.json'
+    previous_items = {}
+    if manifest_path.is_file():
+        try:
+            old = json.loads(manifest_path.read_text(encoding='utf-8'))
+            previous_items = {item['segmentId']: item for item in old.get('segments', []) if 'segmentId' in item}
+        except Exception:
+            previous_items = {}
+
+    assignments = context.doc.get('voiceAssignments') or {}
+    default_model = settings.gemini_tts_model
+    results = []
+    cached_hits = 0
+    generated_count = 0
+    failed_count = 0
+
+    for index, seg in enumerate(segments):
+        context.check_stop()
+        context.report(int(100 * index / max(1, len(segments))))
+        seg_id = seg['id']
+        if not SAFE_ID.match(seg_id):
+            raise ValueError(f'Unsafe segment ID: {seg_id}')
+        speaker_id, voice, model = _resolve_voice(seg, assignments, default_model)
+        prompt = build_tts_prompt(seg, emotions_by_id.get(seg_id))
+        gen_config = {
+            'responseModalities': ['AUDIO'],
+            'speechConfig': {'voiceConfig': {'prebuiltVoiceConfig': {'voiceName': voice}}},
+        }
+        key = _cache_key(model, voice, seg['text'].strip(), prompt, gen_config)
+        wav_path = output_dir / f'{seg_id}.wav'
+        prev = previous_items.get(seg_id)
+
+        if prev and prev.get('status') == 'done' and prev.get('cacheKey') == key:
+            meta = _valid_cached_wav(wav_path)
+            if meta is not None:
+                cached_hits += 1
+                results.append(dict(
+                    segmentId=seg_id,
+                    speakerId=speaker_id,
+                    voice=voice,
+                    model=model,
+                    file=f'tts/{seg_id}.wav',
+                    cacheKey=key,
+                    status='done',
+                    cached=True,
+                    **meta,
+                ))
+                continue
+
+        payload = {'contents': [{'parts': [{'text': prompt}]}], 'generationConfig': gen_config}
+        try:
+            response = context.generate(root, model, payload)
+            raw_wav, meta = decode_tts_audio(response)
+            tmp_wav = wav_path.with_suffix('.tmp')
+            tmp_wav.write_bytes(raw_wav)
+            tmp_wav.replace(wav_path)
+            generated_count += 1
+            results.append(dict(
+                segmentId=seg_id,
+                speakerId=speaker_id,
+                voice=voice,
+                model=model,
+                file=f'tts/{seg_id}.wav',
+                cacheKey=key,
+                status='done',
+                cached=False,
+                **meta,
+            ))
+            _write_manifest(output_dir, dict(model=default_model, segments=results))
+        except AIError as exc:
+            failed_count += 1
+            results.append(dict(
+                segmentId=seg_id,
+                speakerId=speaker_id,
+                voice=voice,
+                model=model,
+                file=None,
+                cacheKey=key,
+                status='failed',
+                error=str(exc),
+            ))
+            # Preserve all already-completed segments in manifest before stopping.
+            for rem in segments[index + 1:]:
+                if rem['id'] in previous_items and previous_items[rem['id']].get('status') == 'done':
+                    results.append(previous_items[rem['id']])
+            _write_manifest(output_dir, dict(model=default_model, segments=results))
+            raise
+        except Exception as exc:
+            failed_count += 1
+            results.append(dict(
+                segmentId=seg_id,
+                speakerId=speaker_id,
+                voice=voice,
+                model=model,
+                file=None,
+                cacheKey=key,
+                status='failed',
+                error=str(exc),
+            ))
+            _write_manifest(output_dir, dict(model=default_model, segments=results))
+
+    _write_manifest(output_dir, dict(model=default_model, segments=results))
+    if failed_count:
+        raise ValueError(f'{failed_count} ta segment uchun TTS audio generatsiyasi yakunlanmadi')
+
+    total_duration = round(sum(item.get('durationSeconds', 0.0) for item in results), 3)
+    return dict(
+        file='tts/manifest.json',
+        segmentCount=len(results),
+        generatedCount=generated_count,
+        cachedCount=cached_hits,
+        failedCount=failed_count,
+        totalDurationSeconds=total_duration,
+    )

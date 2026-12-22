@@ -1,8 +1,139 @@
-from pathlib import Path
-from typing import Protocol
+"""Observable performance analysis, not a claim about a person's internal state."""
+import base64
+import json
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+from app.core.config import settings
+from app.services.gemini_client import response_schema
+from app.services.speaker_detection import audio_part, read_clip
+import soundfile as sf
+
+Emotion = Literal['neutral','happy','fear','anger','surprise','sadness','sarcasm','excitement','unclear']
+Delivery = Literal['normal','laughing','crying','shouting','whispering','breathy']
 
 
-class EmotionAnalysis(Protocol):
-    def detect_emotions(self, workspace: Path, manifest: Path) -> Path:
-        """Return the updated job manifest path after this stage."""
-        ...
+class Event(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    kind: Literal['breath','pause','laugh','sob']
+    start: float = Field(ge=0,allow_inf_nan=False)
+    end: float = Field(gt=0,allow_inf_nan=False)
+
+
+class Performance(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    segmentId: str
+    emotion: Emotion
+    delivery: list[Delivery] = Field(min_length=1,max_length=6)
+    speed: Literal['slow','normal','fast','variable','unclear']
+    intensity: Literal['low','medium','high','variable','unclear']
+    events: list[Event] = Field(max_length=100)
+    instruction: str = Field(min_length=1,max_length=1000)
+    uncertain: bool
+    evidence: str = Field(max_length=1000)
+
+
+class Analysis(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    performances: list[Performance] = Field(max_length=12)
+
+
+def batches(segments):
+    result=[]
+    current=[]
+    for seg in sorted(segments,key=lambda s:s['start']):
+        if seg['end']<=seg['start'] or seg['end']-seg['start']>60:
+            raise ValueError('Split invalid or over-60-second utterances before analysis')
+        if current and (len(current)>=12 or seg['end']-current[0]['start']>30):
+            result.append(current)
+            current=[]
+        current.append(seg)
+    if current:
+        result.append(current)
+    return result
+
+
+def validate_result(data,segments,clip_start,clip_end):
+    expected={s['id'] for s in segments}
+    ids=[p.segmentId for p in data.performances]
+    if len(ids)!=len(set(ids)) or set(ids)!=expected:
+        raise ValueError('Incomplete or duplicate emotion segment IDs')
+    for performance in data.performances:
+        for event in performance.events:
+            if event.end<=event.start or event.end>clip_end-clip_start+.1:
+                raise ValueError('Invalid performance event timestamp')
+
+
+def analyze(path,context):
+    root=path.parent.parent
+    output=root/'transcripts'
+    if output.resolve()!=output or output.is_junction():
+        raise ValueError('Invalid analysis directory')
+    transcript=json.loads((output/'transcript.json').read_text(encoding='utf-8'))
+    if (output/'speakers.json').is_file():
+        transcript['segments']=json.loads((output/'speakers.json').read_text(encoding='utf-8'))['segments']
+    frames=json.loads((root/'frames/manifest.json').read_text(encoding='utf-8'))
+    files=[]
+    offset=0.0
+    for part in context.results['extracting_audio']['output']['parts']:
+        name=part['file']
+        if '/' in name or '\\' in name:
+            raise ValueError('Invalid original filename')
+        original=root/'audio/original'/name
+        duration=sf.info(original).duration
+        files.append((original,offset,duration))
+        offset+=duration
+    groups=batches(transcript['segments'])
+    performances=[]
+    for index,group in enumerate(groups):
+        context.check_stop()
+        context.report(int(100*index/max(1,len(groups))))
+        start=max(0,group[0]['start']-.5)
+        end=min(offset,max(s['end'] for s in group)+.5)
+        audio=read_clip(files,start,end)
+        ids={s['id'] for s in group}
+        matching=[f for f in frames['frames'] if any(
+            ids.intersection(ref.get('segmentIds',[])) or start<=ref['time']<=end for ref in f['references'])]
+        matching=matching[:3]
+        parts=[{'text':'Analyze fictional dialogue performance using original audio, transcript and optional frames. '
+            'Describe audible delivery and contextual cues, not internal mental health or real identity. '
+            'Audio is primary; background music alone does not establish emotion. Visual expressions may belong '
+            'to a listener, so do not attribute them to the speaker without evidence. '
+            'For EVERY segment return its exact ID. emotion can be unclear. delivery includes laughter/crying/'
+            'shouting/whispering/breathy when audible. Mark uncertainty when modalities disagree or speaker is unknown. '
+            'events are audible breaths, pauses, laughs or sobs with seconds RELATIVE TO THIS AUDIO CLIP. '
+            'Write concise Uzbek performance instructions preserving audible pace, intensity and pauses. '
+            'Do not invent events. Clip start on video timeline: '+str(start)+'. '
+            'Dialogue: '+json.dumps(group,ensure_ascii=False)},audio_part(audio)]
+        image_files=[]
+        for frame in matching:
+            image=(root/frame['file']).resolve()
+            if not image.is_relative_to((root/'frames').resolve()) or image.suffix.lower()!='.jpg':
+                raise ValueError('Invalid image path')
+            if image.stat().st_size>settings.frame_max_bytes:
+                raise ValueError('Image exceeds configured bound')
+            parts.extend([{'text':'Frame reference times: '+json.dumps([r['time'] for r in frame['references']])},
+                {'inlineData':{'mimeType':'image/jpeg','data':base64.b64encode(image.read_bytes()).decode()}}])
+            image_files.append(frame['file'])
+        response=context.generate(root,settings.gemini_analysis_model,{
+            'contents':[{'role':'user','parts':parts}], 'generationConfig':{'temperature':0,
+                'responseMimeType':'application/json','responseJsonSchema':response_schema(Analysis)}},
+            audio_seconds=len(audio)/16000)
+        candidate=response.get('candidates',[{}])[0]
+        if candidate.get('finishReason')!='STOP':
+            raise ValueError('Incomplete emotion response')
+        text=''.join(p.get('text','') for p in candidate.get('content',{}).get('parts',[]) if not p.get('thought'))
+        data=Analysis.model_validate_json(text)
+        validate_result(data,group,start,end)
+        for performance in data.performances:
+            item=performance.model_dump()
+            item['events']=[dict(kind=e.kind,start=round(start+e.start,3),end=round(start+e.end,3)) for e in performance.events]
+            item['frames']=image_files
+            item['manualReviewRequired']=True
+            performances.append(item)
+    result=dict(performances=performances,model=settings.gemini_analysis_model,manualReviewRequired=True)
+    temporary=output/'emotions.tmp'
+    temporary.write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')
+    temporary.replace(output/'emotions.json')
+    return dict(file='transcripts/emotions.json',segmentCount=len(performances),
+                uncertainCount=sum(p['uncertain'] for p in performances),manualReviewRequired=True)

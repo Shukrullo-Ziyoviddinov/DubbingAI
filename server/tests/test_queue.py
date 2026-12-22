@@ -97,7 +97,7 @@ def test_expired(client, queue):
 
 
 def test_background(monkeypatch):
-    monkeypatch.setattr(worker, 'STAGES', tuple(s for s in worker.STAGES if s.name not in ('separating_dialogue','transcribing')))
+    monkeypatch.setattr(worker, 'STAGES', tuple(s for s in worker.STAGES if s.name not in ('separating_dialogue','transcribing','detecting_speakers','extracting_frames','analyzing_emotions','translating','assigning_voices','synthesizing_tts','synchronizing_audio','mixing_audio','checking_quality','exporting_video')))
     db = mongomock.MongoClient(tz_aware=True).dubbing.jobs
     monkeypatch.setattr(main, "connect", lambda app: setattr(app.state, "jobs", db))
     monkeypatch.setattr(main.settings, "storage_provider", "local")

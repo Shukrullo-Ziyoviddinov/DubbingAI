@@ -75,8 +75,6 @@ class VideoPart:
     "multipart/form-data": {"schema": {"type": "object", "required": ["video"],
     "properties": {"video": {"type": "string", "format": "binary"}}}}}}})
 async def upload(job_id: UUID, request: Request, jobs=Depends(collection)) -> Job:
-    if settings.storage_provider != "local":
-        raise HTTPException(501, "Hozir faqat lokal yuklash ishlaydi")
     kind, params = parse_options_header(request.headers.get("content-type", ""))
     boundary = params.get(b"boundary", b"")
     if kind != b"multipart/form-data" or not 0 < len(boundary) <= 70:
@@ -122,6 +120,9 @@ async def upload(job_id: UUID, request: Request, jobs=Depends(collection)) -> Jo
             raise ClientDisconnect()
         target = folder / ("video" + suffix)
         partial.replace(target)
+        store = request.app.state.store
+        if hasattr(store, "upload_file"):
+            await asyncio.to_thread(store.upload_file, str(job_id), target, f"input/{target.name}")
         stamp = datetime.now(UTC)
         changes = dict(status="uploaded", currentStage="uploaded", video=video.model_dump(),
                        originalFileName=part.name, inputFileKey=f"input/{target.name}",

@@ -27,16 +27,17 @@ class Settings(BaseSettings):
     gemini_min_interval_seconds: float = Field(2, ge=0, le=3600)
     gemini_translation_model: str = ""
     gemini_qc_model: str = ""
-    openai_api_key: SecretStr = SecretStr("")
     gemini_transcription_model: str = ""
     gemini_analysis_model: str = ""
     gemini_tts_model: str = ""
-    openai_translation_model: str = ""
-    openai_qc_model: str = ""
     audio_device: Literal["auto", "cpu", "cuda"] = "auto"
     audio_separator_provider: str = "local"
     audio_separator_model: str = ""
     frame_analysis_mode: str = "optimized"
+    max_analysis_frames: int = Field(120,ge=1,le=500)
+    frame_max_dimension: int = Field(768,ge=128,le=1536)
+    frame_max_bytes: int = Field(200000,ge=10000,le=1000000)
+    scene_threshold: float = Field(27,gt=0,le=255)
     ffmpeg_path: str = "ffmpeg"
     ffprobe_path: str = "ffprobe"
     temp_dir: Path = Path("temp")

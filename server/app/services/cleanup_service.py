@@ -7,8 +7,6 @@ SCOPE = {"ownerApp": "ai-dubbing-v1", "provider": settings.storage_provider}
 
 def recover_uploads(jobs, store):
     """Only run before accepting traffic in the single-process server."""
-    if settings.storage_provider != "local":
-        return
     query = {**SCOPE, "status": "uploading"}
     for doc in jobs.find(query):
         try:
@@ -26,7 +24,7 @@ def recover_uploads(jobs, store):
 
 def sweep(jobs, store):
     now = datetime.now(UTC)
-    query = {**SCOPE, "expiresAt": {"$lte": now}, "purgeAt": {"$exists": False},
+    query = {**SCOPE, "expiresAt": {"$lte": now}, "purgeAt": None,
              "status": {"$nin": ["processing", "uploading", "queued"]}}
     for doc in jobs.find(query):
         try:

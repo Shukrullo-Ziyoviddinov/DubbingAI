@@ -10,6 +10,7 @@ import soundfile as sf
 from scipy.signal import resample_poly
 from pydantic import BaseModel, Field, ConfigDict
 from app.core.config import settings
+from app.services.gemini_client import response_schema
 
 WINDOW = 60
 CONTEXT = 2
@@ -98,7 +99,7 @@ def transcribe(path, context):
                 payload = {'contents':[{'role':'user','parts':[{'text':prompt},
                     {'inlineData':{'mimeType':'audio/wav','data':base64.b64encode(buffer.getvalue()).decode()}}]}],
                     'generationConfig':{'responseMimeType':'application/json',
-                        'responseJsonSchema':Transcript.model_json_schema(), 'temperature':0}}
+                        'responseJsonSchema':response_schema(Transcript), 'temperature':0}}
                 response = context.generate(root,model,payload,audio_seconds=len(data)/16000)
                 result = parse_response(response,(right-left)/audio.samplerate)
                 for seg in result.segments:

@@ -14,7 +14,7 @@ from test_api import client
 
 @pytest.mark.parametrize("layout,channels", [("mono",1), ("stereo",2), ("5.1",6), ("7.1",8)])
 def test_tracks(client, monkeypatch, layout, channels):
-    monkeypatch.setattr(worker, 'STAGES', tuple(s for s in worker.STAGES if s.name not in ('separating_dialogue','transcribing')))
+    monkeypatch.setattr(worker, 'STAGES', tuple(s for s in worker.STAGES if s.name not in ('separating_dialogue','transcribing','detecting_speakers','extracting_frames','analyzing_emotions','translating','assigning_voices','synthesizing_tts','synchronizing_audio','mixing_audio','checking_quality','exporting_video')))
     db = main.app.state.jobs = mongomock.MongoClient(tz_aware=True).dubbing.jobs
     store = main.app.state.store
     monkeypatch.setattr(audio, "SEGMENT_SECONDS", 1)

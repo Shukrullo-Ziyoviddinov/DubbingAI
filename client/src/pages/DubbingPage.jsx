@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import Header from '../components/Header'
+import VoiceManager from '../components/VoiceManager'
 import Dropdown from '../components/Dropdown'
 import Sidebar from '../components/Sidebar'
 import VideoUpload from '../components/VideoUpload'
@@ -23,7 +24,7 @@ export default function DubbingPage() {
   const done = !!job?.inputFileKey
   const active = ['queued','processing'].includes(job?.status)
   const canStart = done && (['uploaded','failed','cancelled'].includes(job.status) ||
-    (job.status === 'ready' && (!job.transcript || track !== job.selectedTrack))) && job.video?.audioTracks > 0
+    (job.status === 'ready' && (!job.export || track !== job.selectedTrack))) && job.video?.audioTracks > 0
   return <>
     <Sidebar active={page} onChange={setPage}/>
     <div className="workspace">
@@ -51,21 +52,24 @@ export default function DubbingPage() {
               {busy?'Kuting…':job?'Qayta yuklash':'Videoni yuklash'}
             </button>}
           {job && !busy && !active && <button className="remove" onClick={remove}>Vazifa va fayllarni o‘chirish</button>}
-          {(error || job?.error) && <p role="alert">{error || job.error}</p>}
+          {(error || job?.error) && <p className="alert-error" role="alert">{error || job.error}</p>}
           {!ready && <p>{health ? 'Video yuklash uchun MongoDB ulanishini sozlang.' : 'Serverga ulanish kutilmoqda.'}</p>}
         </section>
         <aside>
           <h2>{done ? 'Video tayyorlash' : 'Video yuklash'}</h2>
           <DubbingProgress job={job} sending={sending} percent={percent}/>
           <CostSummary job={job}/>
+          {Object.keys(job?.voiceAssignments ?? {}).length>0 && <VoiceManager key={job.jobId} job={job}/>}
           {active && <button disabled={busy || job.cancelRequested} onClick={()=>action('cancel')}>
             {job.cancelRequested ? 'To‘xtatilmoqda…' : 'Vazifani bekor qilish'}
           </button>}
           {canStart && <button disabled={busy || !ready} onClick={()=>action(track == null ? 'start' : 'start?track='+track)}>
-            {job.status === 'uploaded' || job.status === 'ready' ? 'Transkripsiyani boshlash' : 'Davom ettirish'}
+            {job.status === 'uploaded' ? 'Dublyajni boshlash' : job.status === 'ready' ? 'Qayta ishlash' : 'Qayta urinish'}
           </button>}
-          <p>Ovozlashtirish keyingi bosqichlarda ulanadi.</p>
-          <div className="test"><DownloadResult/></div>
+          {done && job.status === 'failed' && job.translation && <button className="remove" disabled={busy || !ready} onClick={()=>action('tts/retry')}>
+            Faqat TTS va keyingilarini qayta urinish
+          </button>}
+          <div className="test"><DownloadResult job={job} busy={busy} onConfirm={()=>action('download/confirm')}/></div>
         </aside>
       </div>
     </main>

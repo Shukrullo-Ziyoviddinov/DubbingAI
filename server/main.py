@@ -7,7 +7,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from pymongo.errors import PyMongoError
 from botocore.exceptions import BotoCoreError, ClientError
-from app.api import health, jobs, upload
+from app.api import health, jobs, upload, voices, download
 from app.core.config import settings, ROOT
 from app.core.database import connect
 from app.core.exceptions import invalid, unavailable
@@ -41,7 +41,7 @@ async def lifespan(app):
     stop = asyncio.Event()
     app.state.wake = asyncio.Event()
     tasks = [asyncio.create_task(cleanup(app, stop))]
-    if app.state.jobs is not None and settings.storage_provider == "local":
+    if app.state.jobs is not None:
         tasks.append(asyncio.create_task(consume(app.state.jobs, app.state.store, stop, app.state.wake)))
     try:
         yield
@@ -55,13 +55,15 @@ async def lifespan(app):
 
 app = FastAPI(title=settings.app_name, lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=[settings.frontend_url],
-                   allow_methods=["GET","POST","DELETE"], allow_headers=["Content-Type"])
+                   allow_methods=["GET","POST","DELETE","PATCH"], allow_headers=["Content-Type"])
 for error in (PyMongoError, OSError, BotoCoreError, ClientError):
     app.add_exception_handler(error, unavailable)
 app.add_exception_handler(RequestValidationError, invalid)
 app.include_router(health.router)
 app.include_router(jobs.router)
 app.include_router(upload.router)
+app.include_router(voices.router)
+app.include_router(download.router)
 
 if __name__ == "__main__":
     uvicorn.run(app, host=settings.app_host, port=settings.app_port)

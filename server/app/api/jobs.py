@@ -36,6 +36,16 @@ def read(doc=Depends(existing)) -> Job:
     return Job.model_validate({key: doc[key] for key in Job.model_fields if key in doc})
 
 
+@router.get('/{job_id}/translation')
+def translation_file(request: Request, doc=Depends(existing)):
+    if not doc.get('translation') or doc['status']!='ready':
+        raise HTTPException(409,'Tarjima hali tayyor emas')
+    path=request.app.state.store.path(doc['jobId'])/'translated/dialogue_uz.json'
+    if path.resolve()!=path or not path.is_file():
+        raise HTTPException(404,'Tarjima fayli topilmadi')
+    return FileResponse(path,media_type='application/json',filename='dialogue_uz.json')
+
+
 @router.get('/{job_id}/transcript')
 def transcript_file(request: Request, doc=Depends(existing)):
     if not doc.get('transcript') or doc['status'] != 'ready':
@@ -46,10 +56,107 @@ def transcript_file(request: Request, doc=Depends(existing)):
     return FileResponse(path,media_type='application/json',filename='transcript.json')
 
 
+@router.get('/{job_id}/speakers')
+def speakers_file(request: Request, doc=Depends(existing)):
+    if not doc.get('speakers') or doc['status'] != 'ready':
+        raise HTTPException(409,'Gapiruvchilar hali tayyor emas')
+    path=request.app.state.store.path(doc['jobId'])/'transcripts/speakers.json'
+    if path.resolve()!=path or not path.is_file():
+        raise HTTPException(404,'Fayl topilmadi')
+    return FileResponse(path,media_type='application/json',filename='speakers.json')
+
+
+@router.get('/{job_id}/emotions')
+def emotions_file(request: Request, doc=Depends(existing)):
+    if not doc.get('emotions') or doc['status'] != 'ready':
+        raise HTTPException(409,'Ijro tahlili hali tayyor emas')
+    path=request.app.state.store.path(doc['jobId'])/'transcripts/emotions.json'
+    if path.resolve()!=path or not path.is_file():
+        raise HTTPException(404,'Fayl topilmadi')
+    return FileResponse(path,media_type='application/json',filename='emotions.json')
+
+
+@router.get('/{job_id}/tts')
+def tts_manifest(request: Request, doc=Depends(existing)):
+    path = request.app.state.store.path(doc['jobId']) / 'tts/manifest.json'
+    if path.resolve() != path or not path.is_file():
+        raise HTTPException(404, 'TTS natijasi hali tayyor emas')
+    return FileResponse(path, media_type='application/json', filename='manifest.json')
+
+
+@router.get('/{job_id}/tts/{segment_id}')
+def tts_segment_audio(segment_id: str, request: Request, doc=Depends(existing)):
+    from app.services.tts import SAFE_ID
+    if not SAFE_ID.match(segment_id):
+        raise HTTPException(422, 'Noto‘g‘ri segment ID')
+    path = request.app.state.store.path(doc['jobId']) / 'tts' / f'{segment_id}.wav'
+    if path.resolve() != path or not path.is_file():
+        raise HTTPException(404, 'Segment audiosi topilmadi')
+    return FileResponse(path, media_type='audio/wav', filename=f'{segment_id}.wav')
+
+
+@router.post('/{job_id}/tts/retry')
+async def retry_tts(request: Request, doc=Depends(existing), jobs=Depends(collection)) -> Job:
+    if not (doc.get('stageResults') or {}).get('translating'):
+        raise HTTPException(409, 'Avval tarjima bosqichi yakunlanishi kerak')
+    stamp = datetime.now(UTC)
+    updated = await run_in_threadpool(
+        jobs.find_one_and_update,
+        {**SCOPE, '_id': doc['_id'], 'status': {'$in': ['ready', 'failed', 'cancelled']},
+         'expiresAt': {'$gt': stamp}},
+        {'$set': {'status': 'queued', 'currentStage': 'queued', 'queuedAt': stamp,
+                  'updatedAt': stamp, 'attempt': 0, 'retryAt': None, 'error': None, 'cancelRequested': False},
+         '$unset': {'stageResults.synthesizing_tts': '', 'tts': '', 'stageResults.synchronizing_audio': '', 'sync': '', 'stageResults.mixing_audio': '', 'mix': '', 'stageResults.checking_quality': '', 'qc': '', 'stageResults.exporting_video': '', 'export': '', 'outputFileKey': ''}},
+        return_document=ReturnDocument.AFTER,
+    )
+    if not updated:
+        raise HTTPException(409, 'Vazifa holati qayta urinishga mos emas')
+    request.app.state.wake.set()
+    return read(updated)
+
+
+@router.get('/{job_id}/sync')
+def sync_manifest(request: Request, doc=Depends(existing)):
+    path = request.app.state.store.path(doc['jobId']) / 'sync/manifest.json'
+    if path.resolve() != path or not path.is_file():
+        raise HTTPException(404, 'Sinxronizatsiya natijasi hali tayyor emas')
+    return FileResponse(path, media_type='application/json', filename='manifest.json')
+
+
+@router.get('/{job_id}/sync/audio')
+def sync_audio(request: Request, doc=Depends(existing)):
+    path = request.app.state.store.path(doc['jobId']) / 'sync/dubbed_speech.wav'
+    if path.resolve() != path or not path.is_file():
+        raise HTTPException(404, 'Sinxronizatsiya audiosi hali tayyor emas')
+    return FileResponse(path, media_type='audio/wav', filename='dubbed_speech.wav')
+
+
+@router.get('/{job_id}/mix')
+def mix_manifest(request: Request, doc=Depends(existing)):
+    path = request.app.state.store.path(doc['jobId']) / 'mix/manifest.json'
+    if path.resolve() != path or not path.is_file():
+        raise HTTPException(404, 'Audio mixing natijasi hali tayyor emas')
+    return FileResponse(path, media_type='application/json', filename='manifest.json')
+
+
+@router.get('/{job_id}/mix/audio')
+def mix_audio_file(request: Request, doc=Depends(existing)):
+    path = request.app.state.store.path(doc['jobId']) / 'mix/dubbed_audio.wav'
+    if path.resolve() != path or not path.is_file():
+        raise HTTPException(404, 'Tayyor dublaj audiosi hali tayyor emas')
+    return FileResponse(path, media_type='audio/wav', filename='dubbed_audio.wav')
+
+
+@router.get('/{job_id}/qc')
+def qc_report(request: Request, doc=Depends(existing)):
+    path = request.app.state.store.path(doc['jobId']) / 'qc/report.json'
+    if path.resolve() != path or not path.is_file():
+        raise HTTPException(404, 'Sifat nazorati hisoboti hali tayyor emas')
+    return FileResponse(path, media_type='application/json', filename='report.json')
+
+
 @router.post("/{job_id}/start")
 async def start(request: Request, track: int | None = None, doc=Depends(existing), jobs=Depends(collection)) -> Job:
-    if SCOPE["provider"] != "local":
-        raise HTTPException(501, "Navbat faqat lokal fayllar uchun ochiq")
     tracks = (doc.get("video") or {}).get("tracks", [])
     if track is None:
         track = doc.get("selectedTrack")

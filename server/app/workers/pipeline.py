@@ -85,9 +85,17 @@ class Pipeline:
         for stage in self.stages:
             self.stage = stage
             result = previous.get(stage.name)
-            # Recreate file outputs after a crash or a new track selection.
-            if stage.name == "extracting_audio":
-                result = None
+            # Recreate file outputs only if audio files are missing or track selection changed.
+            if stage.name == "extracting_audio" and result:
+                out = result.get("output") or {}
+                parts = out.get("parts") or []
+                track_idx = (out.get("track") or {}).get("index")
+                selected = self.doc.get("selectedTrack")
+                root = path.parent.parent
+                if (selected is not None and track_idx != selected) or not parts or any(
+                    not (root / "audio/original" / p["file"]).is_file() for p in parts
+                ):
+                    result = None
             if result and result["version"] == stage.version:
                 self.results[stage.name] = result
                 self.completed += stage.weight
@@ -119,7 +127,27 @@ class Pipeline:
         audio = self.results.get("extracting_audio", {}).get("output")
         stems = self.results.get("separating_dialogue", {}).get("output")
         transcript = self.results.get('transcribing', {}).get('output')
-        self.save(status="ready", currentStage='transcript_ready' if transcript else "stems_ready" if stems else "audio_ready" if audio else "awaiting_audio",
+        speakers = self.results.get('detecting_speakers', {}).get('output')
+        frames = self.results.get('extracting_frames', {}).get('output')
+        emotions = self.results.get('analyzing_emotions', {}).get('output')
+        translation = self.results.get('translating', {}).get('output')
+        voices = self.results.get('assigning_voices', {}).get('output')
+        tts = self.results.get('synthesizing_tts', {}).get('output')
+        sync = self.results.get('synchronizing_audio', {}).get('output')
+        mix = self.results.get('mixing_audio', {}).get('output')
+        qc = self.results.get('checking_quality', {}).get('output')
+        export = self.results.get('exporting_video', {}).get('output')
+        self.save(status="ready", currentStage='export_ready' if export else 'qc_ready' if qc else 'mix_ready' if mix else 'sync_ready' if sync else 'tts_ready' if tts else 'voices_ready' if voices else 'translation_ready' if translation else 'emotions_ready' if emotions else 'speakers_ready' if speakers else 'transcript_ready' if transcript else "stems_ready" if stems else "audio_ready" if audio else "awaiting_audio",
+                  outputFileKey=export['primaryFile'] if export else None,
+                  export=export,
+                  qc=qc,
+                  mix=mix,
+                  sync=sync,
+                  tts=tts,
+                  translation=translation,
+                  emotions=emotions,
+                  speakers=speakers,
+                  frames=frames,
                   transcript=transcript,
                   stems=stems,
                   audio=audio, progress=100,

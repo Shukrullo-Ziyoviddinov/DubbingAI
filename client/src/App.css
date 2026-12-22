@@ -85,3 +85,8 @@ a:focus-visible,button:focus-visible{outline:3px solid #48a88d;outline-offset:3p
 .dropdown-option{display:flex;justify-content:space-between;gap:12px;padding:11px 12px;border-radius:7px;font-weight:400;font-size:14px;cursor:pointer;color:#3a535a}
 .dropdown-option.highlighted{background:#f0f7f4}
 .dropdown-option[aria-selected=true]{background:#e7f4ed;color:#08675f;font-weight:600}
+.alert-error{margin-top:14px;padding:12px 14px;border-radius:10px;background:#fff2ef;border:1px solid #e3b7b0;color:#a33226;text-align:left;font-weight:500}
+.download-box{display:grid;gap:12px}
+.download-btn{display:block;text-align:center;padding:13px 16px;border-radius:10px;background:#08675f;color:#fff;text-decoration:none;font-weight:600}
+.download-btn:hover{background:#06534c}
+.audio-result .row{flex-wrap:wrap;gap:8px;margin-top:8px}

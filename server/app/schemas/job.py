@@ -37,6 +37,18 @@ class Job(JobInput):
     audio: dict | None = None
     stems: dict | None = None
     transcript: dict | None = None
+    speakers: dict | None = None
+    frames: dict | None = None
+    emotions: dict | None = None
+    translation: dict | None = None
+    tts: dict | None = None
+    sync: dict | None = None
+    mix: dict | None = None
+    qc: dict | None = None
+    export: dict | None = None
+    keepOriginalAudio: bool = True
+    voiceAssignments: dict = Field(default_factory=dict)
+    voiceRevision: int = 0
     jobId: str
     status: Literal["created","uploading","uploaded","queued","processing","ready","completed","failed","cancelled","expired"] = "created"
     cancelRequested: bool = False
@@ -52,6 +64,8 @@ class Job(JobInput):
     durationSeconds: float = 0
     estimatedCost: float | None = None
     actualCost: float | None = None
+    tariffEquivalentCost: float | None = None
+    billingMode: str = 'free'
     knownCost: float = 0
     costComplete: bool = False
     audioSeconds: float = 0
@@ -60,6 +74,8 @@ class Job(JobInput):
     createdAt: datetime
     updatedAt: datetime
     expiresAt: datetime
+    downloadConfirmedAt: datetime | None = None
+    purgeAt: datetime | None = None
 
     @classmethod
     def create(cls, data: JobInput):

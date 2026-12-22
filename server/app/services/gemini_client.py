@@ -18,6 +18,19 @@ class AIError(Exception):
     pass
 
 
+def response_schema(model):
+    """Keep provider grammar small, enforce full constraints with local Pydantic."""
+    ignored={'title','minimum','maximum','exclusiveMinimum','exclusiveMaximum',
+             'minLength','maxLength','minItems','maxItems','additionalProperties'}
+    def clean(value):
+        if isinstance(value,dict):
+            return {key:clean(item) for key,item in value.items() if key not in ignored}
+        if isinstance(value,list):
+            return [clean(item) for item in value]
+        return value
+    return clean(model.model_json_schema())
+
+
 def prices():
     return json.loads((ROOT / 'pricing.json').read_text(encoding='utf-8'))
 
@@ -83,10 +96,11 @@ class GeminiClient:
     def summary(self):
         rows = self.db.execute('SELECT state,cost,estimate,audio_seconds FROM calls').fetchall()
         complete = all(state == 'done' and price is not None for state, price, _, _ in rows)
-        return dict(actualCost=sum(r[1] or 0 for r in rows) if complete and rows else None,
-                    knownCost=sum(r[1] or 0 for r in rows),
+        return dict(actualCost=None,
+                    tariffEquivalentCost=sum(r[1] or 0 for r in rows) if complete and rows else None,
+                    billingMode='free', knownCost=0,
                     estimatedCost=sum(r[2] or 0 for r in rows) if rows and all(r[2] is not None for r in rows) else None,
-                    costComplete=bool(rows) and complete, requests=len(rows), audioSeconds=sum(r[3] or 0 for r in rows))
+                    costComplete=False, requests=len(rows), audioSeconds=sum(r[3] or 0 for r in rows))
 
     def generate(self, model, payload, estimated_usage=None, audio_seconds=0, check=lambda: None):
         global LAST_CALL

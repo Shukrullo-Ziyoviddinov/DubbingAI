@@ -118,3 +118,55 @@ transcripts/transcript.json original til, segment ID, original matn, boshlanish/
 Job ready/transcript_ready bo‘lganda GET /api/jobs/{job_id}/transcript JSON faylni beradi. UI original til va dialoglar sonini ko‘rsatadi. Gemini javoblari job cache ichida saqlanadi, takroriy so‘rovlar qayta to‘lanmaydi. Transkripsiya qayta boshlansa, o‘zgarmagan oynalar cache’dan olinadi.
 
 Real sinov uchun test_transcription_sample.py faqat alohida ruxsat bilan bajariladi. U temp/separation_sample ichidagi 30 soniyalik dialogni Google Gemini’ga yuboradi va pulli so‘rov bo‘lishi mumkin. pytest bu skriptni bajarmaydi.
+
+## 8-bosqich gapiruvchilar
+
+detecting_speakers transkripsiyadan keyin bajariladi. Faqat Gemini ishlatiladi. 60 soniyalik audio bo‘laklari oldingi gapiruvchilarning 3 soniyagacha reference kliplari bilan solishtiriladi. ID butun job doirasida SPEAKER_01, SPEAKER_02 kabi beriladi. Bu real shaxs yoki ekrandagi personaj ismini aniqlash emas. Ovoz tembri, balandligi, tezligi va aksenti haqida model tavsifi olinadi. Noaniq turn speakerId=null bilan qoladi. Ustma-ust nutqda alohida turns va overlaps saqlanadi.
+
+transcripts/speakers.json ichida speakers, turns, overlaps va transkripsiyaning speakerIds bilan boyitilgan segments maydonlari bor. GET /api/jobs/{job_id}/speakers tayyor JSON ni beradi. Original transcript.json saqlanadi. Ko‘pi bilan 30 reference ovoz bilan ishlash ko‘zda tutilgan. Ko‘proq personaj uchun qo‘lda guruhlash kerak bo‘lishi mumkin. Bu bosqichda har yangi qismga oldingi reference audio yana yuboriladi, sarfi AI hisobiga kiradi.
+
+Gemini asosidagi ovoz mosligi taxminiy. Sahna, shovqin yoki hissiyot almashganda yangi speaker xato yaratilishi mumkin. manualReviewRequired doim true. Real kino namunasi bilan diarizatsiya va overlap sifati hali tasdiqlanmagan. Bepul loyiha tasdig‘i berilmaguncha tashqi generatsiya bloklangan.
+
+## 9-bosqich muhim kadrlar
+
+extracting_frames transkripsiyadan keyin va Speaker Detection oldidan lokal bajariladi. SceneDetect ContentDetector video kadrlarini 320 px tahlil nusxasida ko‘rib, keskin sahna almashishlarini aniqlaydi. Har sahnadagi birinchi va oxirgi dialog o‘rtasidan kadr tanlanadi, dialogsiz sahnalardan kontekst kadri olinadi. Foydali kadr tanlash hozir vaqt va sahna asosidagi qoida, semantik AI bahosi emas.
+
+MAX_ANALYSIS_FRAMES=120, FRAME_MAX_DIMENSION=768, FRAME_MAX_BYTES=200000 va SCENE_THRESHOLD=27 .env orqali o‘zgartiriladi. dHash va o‘rtacha rang yaqinligi orqali takrorlar chiqariladi. Bir rasmga bir nechta vaqt/dialog reference bog‘lanishi mumkin. Byudjet yetmaganda tashlab ketilgan nomzodlar soni manifestda bor. Bu barcha dialoglar qamrab olinishini kafolatlamaydi.
+
+frames/manifest.json sahnalar, vaqtlar, segment ID, rasm o‘lchami va fayl yo‘llarini saqlaydi. JPEG fayllar frames/images-<uuid> papkasida. Original video o‘zgarmaydi va Gemini so‘rovi yuborilmaydi. OpenCV vaqtlarining aniqligi FPS ga bog‘liq, VFR videoda vaqtlar taxminiy. Asta-sekin fade o‘tishlari uchun qo‘shimcha detector keyinchalik kerak bo‘lishi mumkin.
+
+## 10-bosqich hissiyot va ijro
+
+analyzing_emotions har dialog uchun original audio, transkripsiya va frames/manifest.json dagi mos kadrlardan foydalanadi. Ko‘pi bilan 12 ta dialog va odatda 30 soniyalik guruh bitta so‘rovda yuboriladi. Bitta dialog 60 soniyadan uzun bo‘lsa avval qismlarga bo‘lish talab qilinadi. Har guruhga eng ko‘pi 3 JPEG qo‘shiladi. Kadr topilmasa audio va matn tahlili ishlaydi.
+
+transcripts/emotions.json har segment uchun emotion, delivery, speed, intensity, events, instruction, evidence va uncertain qaytaradi. Normal nutq, xursandchilik, qo‘rquv, jahl, hayrat, xafalik, kinoya, hayajon; kulish, yig‘lash, baqirish, pichirlash va nafasli ijro hisobga olingan. Nafas/pauza/laugh/sob vaqtlari global audio vaqtiga o‘tkaziladi. Model javobi barcha segment ID larini aynan bir marta qamrashi shart. Eventlar vaqt chegaralaridan chiqsa javob rad etiladi.
+
+Bu aktyor ijrosining taxminiy tahlili. Kadrdagi reaksiya tinglovchiga tegishli bo‘lishi mumkin, audio ustuvor. Odamning ichki holati yoki ruhiy salomatligi haqida xulosa qilinmaydi. manualReviewRequired doim true. Speaker ma’lumotlari mavjud bo‘lsa payloadga qo‘shiladi.
+
+GET /api/jobs/{job_id}/emotions tayyor JSON faylni beradi. UI natijalar soni va noaniq tahlillar sonini ko‘rsatadi. API sarfi va cache umumiy GeminiClient orqali boshqariladi. Free Tier limiti tugasa to‘xtaydi, pulli rejimga avtomatik o‘tmaydi.
+
+Real multimodal sinov bajarilmadi. Avtomatik ruxsat tekshiruvi oldingi audio roziligi video kadrlari eksportini qamramaganini bildirdi. 30 soniyalik original audio, dialog va 3 tagacha kadrni Google Gemini’ga yuborish uchun foydalanuvchining alohida roziligi kerak.
+
+## 11-bosqich o‘zbekcha kontekstli tarjima
+
+Faqat Gemini ishlatiladi. OpenAI client yo‘q, eski runtime OpenAI konfiguratsiya maydonlari olib tashlangan. Mavjud .env qiymatlari o‘chirilmagan. GEMINI_TRANSLATION_MODEL va GEMINI_QC_MODEL tarjima hamda alohida sifat tekshiruvi uchun ishlatiladi.
+
+12 dialoglik guruh oldingi 3 ta, keyingi 3 ta dialog, oldingi tarjima, mavjud Speaker ID, emotion ijro ko‘rsatmalari va sahna vaqt chegaralarini oladi. Xom video kadrlar bu bosqichda qayta yuborilmaydi. Vizual sahna mazmuni faqat oldingi tahlildagi evidence orqali cheklangan ko‘rinishda mavjud. Har bir matn tarjimadan keyin boshqa so‘rovda ma’no, ismlar, uslub va idiomalar uchun tekshiriladi.
+
+translated/glossary.json ixtiyoriy tahrir lug‘ati. Uning formati source, target, kind maydonli ro‘yxat. kind name, term yoki phrase bo‘ladi. Generatsiya lug‘ati dialogue_uz.json ichida saqlanadi. Mavjud atama qayta boshqa tarjima bilan kelganda bosqich rad etiladi. Tekshiruv yakuniy matnda atama yo‘q bo‘lsa muammoni belgilaydi.
+
+translated/dialogue_uz.json vaqtlar, originalText, yakuniy text, speakerIds, adaptationNote, issues va needsReview ni saqlaydi. Belgilar soniga asoslangan davomiylik faqat taxmin, 14 belgi/soniya yo‘riq qiymati ishlatiladi. TTS yaratilmaguncha audioTimingVerified=false. Har bir natija inson tahririni talab qilishi mumkin. Professional sifat va original davomiylikka aniq moslik kafolatlanmaydi.
+
+GET /api/jobs/{job_id}/translation tayyor JSON faylni beradi. UI dialoglar va tekshiriladigan gaplar sonini ko‘rsatadi. Bepul limit tugaganda to‘xtaydi, boshqa provayderga yoki pulli rejimga o‘tmaydi. Oldingi muvaffaqiyatli API javoblari job cache orqali qayta ishlatiladi.
+
+## 12-bosqich personaj ovozlari
+
+Gemini rasmiy prebuilt katalogidagi 30 ta ovoz /api/voices orqali ko‘rsatiladi. Har Speaker ID uchun voiceAssignments ichida ovoz va model saqlanadi. Qayta ishlaganda shu tanlov saqlanadi. Tavsiya speaker description bilan katalogdagi style so‘zlari mosligiga asoslanadi, akustik embedding mosligi yoki personaj xarakterini aniq aniqlash emas. Moslik topilmasa farqli bo‘sh ovoz taklif qilinadi. 30 dan ko‘p personaj uchun avtomatik takrorlash o‘rniga qo‘lda qaror talab qilinadi.
+
+PATCH /api/jobs/{job_id}/voices/{speaker_id} body voice va revision orqali qo‘lda almashtiradi. Boshqa personajga band ovoz rad etiladi. Revision eskirsa 409 qaytadi. source=manual saqlanadi va keyingi ishga tushishda o‘zgarmaydi. Yangi ovoz tanlanganda pronunciationReviewed=false.
+
+POST /api/jobs/{job_id}/voices/{speaker_id}/sample doimiy qisqa o‘zbekcha matndan namuna yaratadi. Ovoz va model bir xil bo‘lsa Gemini cache ishlatiladi. GET /api/jobs/{job_id}/voice-samples/{voice} WAV oqimini beradi. UI’da audio controls orqali tinglanadi. Bepul limit tugasa to‘xtaydi. Model yoki voice API tomonidan rad etilsa boshqa pulli modelga almashmaydi.
+
+Kore va Puck ovozlarida real Gemini namunasi olindi. server/temp/separation_sample/voices ichida har biri 24 kHz mono va taxminan 8.25 soniya. Fayllar turlicha va audio qiymatlari chekli. O‘zbek talaffuzining tabiiyligi inson tomonidan hali baholanmagan. Rasmiy yangi TTS modellari Northern Uzbek ni ko‘rsatadi, joriy eski 2.5 model bilan amaliy talaffuz alohida tekshirilishi kerak. Bir xil voice ID va model saqlanishi generatsiyalar tembri mutlaq bir xil bo‘lishini kafolatlamaydi.
+
+Speaker Detection haqiqiy namunasi hali 503 sababli tayyor bo‘lmagan. Shu bois real film personajlariga biriktirish to‘liq sinovdan o‘tmagan, barqarorlik va qo‘lda almashtirish alohida sun’iy testlarda tekshirildi.

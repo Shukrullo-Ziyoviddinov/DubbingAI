@@ -5,3 +5,5 @@ torchvision==0.26.0
 audio-separator==0.49.1
 onnxruntime==1.32.0
 audioread
+opencv-python-headless
+scenedetect~=0.7.0
