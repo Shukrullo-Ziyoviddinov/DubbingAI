@@ -1,4 +1,4 @@
-﻿from pathlib import Path
+from pathlib import Path
 from typing import Literal
 from pydantic import SecretStr, PositiveInt, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -45,6 +45,9 @@ class Settings(BaseSettings):
     max_upload_size_mb: PositiveInt = 10000
     max_concurrent_jobs: int = Field(1, ge=1, le=1)
     file_retention_hours: PositiveInt = 24
+    api_access_token: SecretStr = SecretStr("")
+    admin_password: SecretStr = SecretStr("")
+    rate_limit_per_minute: int = Field(120, ge=10, le=10000)
     log_level: Literal["DEBUG","INFO","WARNING","ERROR"] = "INFO"
 
 

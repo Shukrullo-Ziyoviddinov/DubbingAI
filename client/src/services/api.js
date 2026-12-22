@@ -1,10 +1,21 @@
 const base = import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000'
 
-export async function api(path, method = 'GET', data, timeout = 15000) {
+export function getDeviceId() {
+  let id = localStorage.getItem('dubbingDeviceId')
+  if (!id) {
+    id = (typeof crypto !== 'undefined' && crypto.randomUUID) ? crypto.randomUUID() : String(Date.now()) + '-' + Math.random().toString(16).slice(2)
+    localStorage.setItem('dubbingDeviceId', id)
+  }
+  return id
+}
+
+export async function api(path, method = 'GET', data, timeout = 15000, extraHeaders = {}) {
+  const headers = {'X-Device-Id': getDeviceId(), ...extraHeaders}
+  if (data) headers['Content-Type'] = 'application/json'
   const response = await fetch(base + '/api/' + path, {
     method, signal: AbortSignal.timeout(timeout),
-    headers: data ? {'Content-Type':'application/json'} : {},
-    body: JSON.stringify(data)
+    headers,
+    body: data ? JSON.stringify(data) : undefined
   })
   if (response.status === 204) return null
   const result = await response.json()
@@ -18,6 +29,7 @@ export function uploadVideo(id, file, signal, progress) {
     const body = new FormData()
     body.append('video', file)
     xhr.open('POST', base + '/api/jobs/' + id + '/upload')
+    xhr.setRequestHeader('X-Device-Id', getDeviceId())
     xhr.responseType = 'json'
     xhr.upload.onprogress = e => {
       if (e.lengthComputable) progress(Math.floor(100 * e.loaded / e.total))

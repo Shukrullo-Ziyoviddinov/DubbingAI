@@ -2,7 +2,8 @@ from datetime import UTC, datetime
 from pymongo import ReturnDocument
 from starlette.concurrency import run_in_threadpool
 from uuid import UUID
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from app.api.access import ensure_device_approved
 from app.core.database import collection
 from app.schemas.job import Job, JobInput
 from app.services.cleanup_service import SCOPE
@@ -12,7 +13,8 @@ router = APIRouter(prefix="/api/jobs")
 
 
 @router.post("", status_code=201)
-def create(data: JobInput, request: Request, jobs=Depends(collection)) -> Job:
+def create(data: JobInput, request: Request, x_device_id: str = Header(default=""), jobs=Depends(collection)) -> Job:
+    ensure_device_approved(jobs, x_device_id)
     job = Job.create(data)
     store = request.app.state.store
     store.prepare(job.jobId)

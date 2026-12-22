@@ -1,4 +1,6 @@
 """Ordered, restartable stages. Results must be small BSON-compatible documents."""
+import gc
+import sys
 import time
 from dataclasses import dataclass
 from datetime import datetime, UTC, timedelta
@@ -124,6 +126,10 @@ class Pipeline:
             self.results[stage.name] = dict(version=stage.version, output=output, finishedAt=now())
             self.report(100, stageResults=self.results, attempt=0, attemptStage=None)
             self.completed += stage.weight
+            gc.collect()
+            torch_mod = sys.modules.get("torch")
+            if torch_mod is not None and torch_mod.cuda.is_available():
+                torch_mod.cuda.empty_cache()
         audio = self.results.get("extracting_audio", {}).get("output")
         stems = self.results.get("separating_dialogue", {}).get("output")
         transcript = self.results.get('transcribing', {}).get('output')
