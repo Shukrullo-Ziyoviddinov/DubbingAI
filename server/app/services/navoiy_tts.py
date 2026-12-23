@@ -40,14 +40,6 @@ NAVOIY_VOICE_PROFILES: dict[str, dict] = {
         'seed': 1986,
         'pitchShiftSemitones': 0.0,
     },
-    'navoiy_male_mature': {
-        'label': 'Erkak (katta, vazmin)',
-        'gender': 'male',
-        'ageGroup': 'adult',
-        'demo': 'long_form.wav',
-        'seed': 2024,
-        'pitchShiftSemitones': -1.5,
-    },
     'navoiy_female_young': {
         'label': 'Ayol (yosh, iliq)',
         'gender': 'female',
