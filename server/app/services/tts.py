@@ -202,9 +202,9 @@ def _resolve_voice(segment: dict, assignments: dict, default_model: str) -> tupl
     return 'UNKNOWN', 'Charon', default_model
 
 
-def _cache_key(model: str, voice: str, text: str, prompt: str, gen_config: dict) -> str:
+def _cache_key(model: str, voice: str, text: str, prompt: str, gen_config: dict, provider: str = 'gemini') -> str:
     body = json.dumps(
-        dict(model=model, voice=voice, text=text, prompt=prompt, generationConfig=gen_config),
+        dict(provider=provider, model=model, voice=voice, text=text, prompt=prompt, generationConfig=gen_config),
         sort_keys=True,
         separators=(',', ':'),
         ensure_ascii=False,
@@ -268,7 +268,13 @@ def synthesize(path: Path, context) -> dict:
             previous_items = {}
 
     assignments = context.doc.get('voiceAssignments') or {}
-    default_model = settings.gemini_tts_model
+    provider = context.doc.get('ttsProvider') or settings.tts_provider
+    default_model = 'navoiy-tts' if provider == 'navoiy' else settings.gemini_tts_model
+    navoiy_refs = None
+    if provider == 'navoiy':
+        from app.services.navoiy_tts import build_navoiy_instruction, extract_speaker_references, synthesize_navoiy_segment
+
+        navoiy_refs = extract_speaker_references(root)
     results = []
     cached_hits = 0
     generated_count = 0
@@ -281,10 +287,21 @@ def synthesize(path: Path, context) -> dict:
         if not SAFE_ID.match(seg_id):
             raise ValueError(f'Unsafe segment ID: {seg_id}')
         speaker_id, voice, model = _resolve_voice(seg, assignments, default_model)
-        age_group = (assignments.get(speaker_id) or {}).get('ageGroup', 'unknown')
-        payload, prompt = build_tts_payload(seg, emotions_by_id.get(seg_id), voice, model, age_group=age_group)
-        gen_config = payload['generationConfig']
-        key = _cache_key(model, voice, seg['text'].strip(), prompt, gen_config)
+        assigned = assignments.get(speaker_id) or {}
+        age_group = assigned.get('ageGroup', 'unknown')
+        gender = assigned.get('gender', 'unknown')
+        perf = emotions_by_id.get(seg_id)
+
+        if provider == 'navoiy':
+            model = 'navoiy-tts'
+            voice = speaker_id
+            instruction = build_navoiy_instruction(perf, gender=gender, age_group=age_group)
+            key = _cache_key(model, voice, seg['text'].strip(), instruction, {'provider': 'navoiy'}, provider='navoiy')
+        else:
+            payload, prompt = build_tts_payload(seg, perf, voice, model, age_group=age_group)
+            gen_config = payload['generationConfig']
+            key = _cache_key(model, voice, seg['text'].strip(), prompt, gen_config, provider='gemini')
+
         wav_path = output_dir / f'{seg_id}.wav'
         prev = previous_items.get(seg_id)
 
@@ -306,8 +323,14 @@ def synthesize(path: Path, context) -> dict:
                 continue
 
         try:
-            response = context.generate(root, model, payload)
-            raw_wav, meta = decode_tts_audio(response)
+            if provider == 'navoiy':
+                ref_wav = navoiy_refs.get(speaker_id) or navoiy_refs.get('UNKNOWN')
+                raw_wav, meta = synthesize_navoiy_segment(
+                    seg['text'], ref_wav, perf=perf, gender=gender, age_group=age_group
+                )
+            else:
+                response = context.generate(root, model, payload)
+                raw_wav, meta = decode_tts_audio(response)
             tmp_wav = wav_path.with_suffix('.tmp')
             tmp_wav.write_bytes(raw_wav)
             tmp_wav.replace(wav_path)
@@ -323,7 +346,7 @@ def synthesize(path: Path, context) -> dict:
                 cached=False,
                 **meta,
             ))
-            _write_manifest(output_dir, dict(model=default_model, segments=results))
+            _write_manifest(output_dir, dict(provider=provider, model=default_model, segments=results))
         except AIError as exc:
             failed_count += 1
             results.append(dict(
@@ -340,7 +363,7 @@ def synthesize(path: Path, context) -> dict:
             for rem in segments[index + 1:]:
                 if rem['id'] in previous_items and previous_items[rem['id']].get('status') == 'done':
                     results.append(previous_items[rem['id']])
-            _write_manifest(output_dir, dict(model=default_model, segments=results))
+            _write_manifest(output_dir, dict(provider=provider, model=default_model, segments=results))
             raise
         except Exception as exc:
             failed_count += 1
@@ -354,9 +377,9 @@ def synthesize(path: Path, context) -> dict:
                 status='failed',
                 error=str(exc),
             ))
-            _write_manifest(output_dir, dict(model=default_model, segments=results))
+            _write_manifest(output_dir, dict(provider=provider, model=default_model, segments=results))
 
-    _write_manifest(output_dir, dict(model=default_model, segments=results))
+    _write_manifest(output_dir, dict(provider=provider, model=default_model, segments=results))
     if failed_count:
         raise ValueError(f'{failed_count} ta segment uchun TTS audio generatsiyasi yakunlanmadi')
 

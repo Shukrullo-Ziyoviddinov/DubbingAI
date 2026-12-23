@@ -148,19 +148,29 @@ def _ai_qc_batch(root: Path, context, group: list[dict], emotions_by_id: dict, s
     return {item.segmentId: item for item in parsed.segments}
 
 
-def _repair_segment(root: Path, context, seg: dict, perf: dict | None, voice: str, model: str, issues: list[str], age_group: str = 'unknown', pitch_semitones: float = 0.0) -> bool:
+def _repair_segment(root: Path, context, seg: dict, perf: dict | None, voice: str, model: str, issues: list[str], age_group: str = 'unknown', pitch_semitones: float = 0.0, gender: str = 'unknown') -> bool:
     """Re-synthesize and re-align a single problematic segment once."""
     sid = seg['id']
     tts_path = root / 'tts' / f'{sid}.wav'
     sync_path = root / 'sync/segments' / f'{sid}.wav'
-    payload, _ = build_tts_payload(seg, perf, voice, model, age_group=age_group)
-    if '3.' not in model:
-        fix_note = 'QC fix: pronounce every Uzbek word clearly and match the requested emotion naturally.'
-        if issues:
-            fix_note += ' Address: ' + '; '.join(issues[:3])
-        payload['contents'][0]['parts'][0]['text'] = fix_note + '\n' + payload['contents'][0]['parts'][0]['text']
-    resp = context.generate(root, model, payload)
-    raw_wav, meta = decode_tts_audio(resp)
+    provider = context.doc.get('ttsProvider') or settings.tts_provider
+    if provider == 'navoiy' or model == 'navoiy-tts':
+        from app.services.navoiy_tts import extract_speaker_references, synthesize_navoiy_segment
+
+        refs = extract_speaker_references(root)
+        ref_wav = refs.get(voice) or refs.get('UNKNOWN')
+        raw_wav, meta = synthesize_navoiy_segment(
+            seg['text'], ref_wav, perf=perf, gender=gender, age_group=age_group
+        )
+    else:
+        payload, _ = build_tts_payload(seg, perf, voice, model, age_group=age_group)
+        if '3.' not in model:
+            fix_note = 'QC fix: pronounce every Uzbek word clearly and match the requested emotion naturally.'
+            if issues:
+                fix_note += ' Address: ' + '; '.join(issues[:3])
+            payload['contents'][0]['parts'][0]['text'] = fix_note + '\n' + payload['contents'][0]['parts'][0]['text']
+        resp = context.generate(root, model, payload)
+        raw_wav, meta = decode_tts_audio(resp)
     tmp_tts = tts_path.with_suffix('.tmp')
     tmp_tts.write_bytes(raw_wav)
     tmp_tts.replace(tts_path)
@@ -302,9 +312,10 @@ def check_quality(path: Path, context) -> dict:
             voice = assigned.get('voice') or tts_item.get('voice') or 'Charon'
             model = assigned.get('model') or tts_item.get('model') or settings.gemini_tts_model
             age_group = assigned.get('ageGroup', 'unknown')
+            gender = assigned.get('gender', 'unknown')
             pitch_semitones = float(assigned.get('pitchShiftSemitones', 0.0))
             if model:
-                repaired = _repair_segment(root, context, t_seg, emotions_by_id.get(sid), voice, model, issues, age_group=age_group, pitch_semitones=pitch_semitones)
+                repaired = _repair_segment(root, context, t_seg, emotions_by_id.get(sid), voice, model, issues, age_group=age_group, pitch_semitones=pitch_semitones, gender=gender)
                 if repaired:
                     repaired_count += 1
 

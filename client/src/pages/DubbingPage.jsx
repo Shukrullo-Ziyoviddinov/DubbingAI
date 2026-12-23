@@ -28,6 +28,7 @@ export default function DubbingPage() {
   }, [])
   const {health, job, busy, action, error, send, remove, sending, percent, cancel} = useDubbingJob()
   const [source, setSource] = useState('auto')
+  const [ttsProvider, setTtsProvider] = useState('gemini')
   const [selection, setSelection] = useState(null)
   const tracks = job?.video?.tracks ?? []
   const track = (selection?.id === job?.jobId ? selection?.index : null) ??
@@ -54,6 +55,16 @@ export default function DubbingPage() {
         <section>
           <VideoUpload limit={health?.maxUploadSizeMB ?? 10000} file={file || (done ? {name:job.originalFileName,size:job.video.sizeBytes} : null)} setFile={setFile} locked={busy || sending || active || done}/>
           <LanguageSelector value={job?.sourceLanguage ?? source} onChange={setSource} locked={!!job || busy}/>
+          <Dropdown
+            label="Ovoz generatsiyasi (TTS)"
+            options={[
+              {value:'gemini', label:'Gemini TTS (Bulutli)'},
+              {value:'navoiy', label:'Navoiy TTS (Lokal, bepul)'},
+            ]}
+            value={job?.ttsProvider ?? ttsProvider}
+            onChange={setTtsProvider}
+            disabled={!!job || busy}
+          />
           {done && current && <div className="track">
             <Dropdown label="Original audio trek" disabled={busy || active} value={track}
               onChange={index=>setSelection({id:job.jobId,index})}
@@ -66,7 +77,7 @@ export default function DubbingPage() {
               {job.cancelRequested ? 'To‘xtatilmoqda…' : 'Dublajni bekor qilish'}
             </button> :
             !done ? <button disabled={!ready || !file || busy}
-              onClick={()=>send({sourceLanguage:source,targetLanguage:'uz'}, file)}>
+              onClick={()=>send({sourceLanguage:source,targetLanguage:'uz',ttsProvider}, file)}>
               {busy ? 'Kuting…' : 'Dublaj qilish'}
             </button> :
             canStart && <button disabled={busy || !ready} onClick={()=>action(track == null ? 'start' : 'start?track='+track)}>

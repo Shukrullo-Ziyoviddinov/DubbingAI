@@ -1,0 +1,174 @@
+import io
+import json
+import wave
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import soundfile as sf
+
+from app.schemas.job import Job, JobInput
+from app.services import navoiy_runtime, navoiy_tts, quality_control, synchronization, tts, voice_manager
+
+
+def _make_wav_bytes(duration_s: float = 0.5, sr: int = 24000) -> bytes:
+    samples = (np.sin(2 * np.pi * 220 * np.arange(int(duration_s * sr)) / sr) * 0.2 * 32767).astype('<i2')
+    buf = io.BytesIO()
+    with wave.open(buf, 'wb') as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(samples.tobytes())
+    return buf.getvalue()
+
+
+def _setup_workspace(tmp_path: Path) -> Path:
+    root = tmp_path / 'job1'
+    (root / 'stems').mkdir(parents=True)
+    (root / 'transcripts').mkdir(parents=True)
+    (root / 'translated').mkdir(parents=True)
+
+    sr = 24000
+    t = np.linspace(0, 4.0, int(4.0 * sr), endpoint=False, dtype=np.float32)
+    sf.write(str(root / 'stems' / 'part_000_dialogue.wav'), 0.1 * np.sin(2 * np.pi * 300 * t), sr)
+
+    speakers = [
+        {'id': 'SPK_1', 'name': 'Speaker 1', 'gender': 'female', 'ageGroup': 'young', 'description': 'Young woman', 'reference': {'start': 0.2, 'end': 2.5}},
+        {'id': 'SPK_2', 'name': 'Speaker 2', 'gender': 'male', 'ageGroup': 'child', 'description': 'Young boy', 'reference': {'start': 1.5, 'end': 3.5}},
+    ]
+    (root / 'transcripts' / 'speakers.json').write_text(json.dumps({'speakers': speakers}), encoding='utf-8')
+    (root / 'transcripts' / 'emotions.json').write_text(
+        json.dumps({'performances': [{'segmentId': 'seg_001', 'emotion': 'excited', 'delivery': 'shouting', 'pace': 'fast', 'energy': 'high'}]}),
+        encoding='utf-8',
+    )
+    (root / 'translated' / 'dialogue_uz.json').write_text(
+        json.dumps({
+            'segments': [
+                {'id': 'seg_001', 'start': 0.2, 'end': 2.0, 'speakerIds': ['SPK_1'], 'text': "To'yga boramiz!"},
+                {'id': 'seg_002', 'start': 2.1, 'end': 3.6, 'speakerIds': ['SPK_2'], 'text': "Salom do'stim"},
+            ]
+        }),
+        encoding='utf-8',
+    )
+    return root
+
+
+def test_job_schema_accepts_tts_provider():
+    data = JobInput(sourceLanguage='en', targetLanguage='uz', ttsProvider='navoiy')
+    job = Job.create(data)
+    assert job.ttsProvider == 'navoiy'
+
+
+def test_voice_manager_assign_navoiy_preserves_gender_and_child_pitch():
+    saved = {}
+    ctx = SimpleNamespace(
+        doc={'ttsProvider': 'navoiy', 'voiceAssignments': {}},
+        results={
+            'detecting_speakers': {
+                'output': {
+                    'speakers': [
+                        {'id': 'SPK_1', 'gender': 'female', 'ageGroup': 'young', 'description': 'Young woman'},
+                        {'id': 'SPK_2', 'gender': 'male', 'ageGroup': 'child', 'description': 'Boy under 10'},
+                    ]
+                }
+            }
+        },
+        save=lambda **kw: saved.update(kw),
+    )
+    out = voice_manager.assign(Path('dummy'), ctx)
+    assert out['provider'] == 'navoiy'
+    assert out['manualReviewRequired'] is False
+    assignments = saved['voiceAssignments']
+    assert assignments['SPK_1']['model'] == 'navoiy-tts'
+    assert assignments['SPK_1']['gender'] == 'female'
+    assert assignments['SPK_2']['pitchShiftSemitones'] == 2.5
+
+
+def test_synthesize_navoiy_zero_gemini_calls_and_caches(tmp_path, monkeypatch):
+    root = _setup_workspace(tmp_path)
+    calls = []
+    gemini_calls = []
+
+    class FakeModel:
+        sample_rate = 24000
+
+        def inference_instruct2(self, text, instruction, prompt_speech_16k, stream=False):
+            calls.append((text, instruction, tuple(prompt_speech_16k.shape)))
+            import torch
+            return [{'tts_speech': torch.zeros((1, 12000), dtype=torch.float32)}]
+
+    monkeypatch.setattr(navoiy_tts, 'load_navoiy_tts', lambda: FakeModel())
+
+    ctx = SimpleNamespace(
+        doc={
+            'ttsProvider': 'navoiy',
+            'voiceAssignments': {
+                'SPK_1': {'voice': 'SPK_1', 'model': 'navoiy-tts', 'gender': 'female', 'ageGroup': 'young', 'pitchShiftSemitones': 0.0},
+                'SPK_2': {'voice': 'SPK_2', 'model': 'navoiy-tts', 'gender': 'male', 'ageGroup': 'child', 'pitchShiftSemitones': 2.5},
+            },
+        },
+        check_stop=lambda: None,
+        report=lambda pct: None,
+        generate=lambda *a, **kw: gemini_calls.append(a),
+    )
+
+    res1 = tts.synthesize(root / 'tts' / 'manifest.json', ctx)
+    assert len(gemini_calls) == 0
+    assert len(calls) == 2
+    assert res1['generatedCount'] == 2
+    assert 'female voice' in calls[0][1]
+    assert 'shouting' in calls[0][1]
+    assert 'childlike tone' in calls[1][1]
+    assert (root / 'tts' / 'refs' / 'SPK_1.wav').is_file()
+    assert (root / 'tts' / 'refs' / 'SPK_2.wav').is_file()
+
+    manifest = json.loads((root / 'tts' / 'manifest.json').read_text(encoding='utf-8'))
+    assert manifest['provider'] == 'navoiy'
+
+    # Second run hits cache without calling Navoiy or Gemini
+    res2 = tts.synthesize(root / 'tts' / 'manifest.json', ctx)
+    assert res2['cachedCount'] == 2
+    assert len(calls) == 2
+    assert len(gemini_calls) == 0
+
+
+def test_qc_repair_and_sync_condense_route_to_navoiy(tmp_path, monkeypatch):
+    root = _setup_workspace(tmp_path)
+    (root / 'tts').mkdir(parents=True, exist_ok=True)
+    (root / 'sync' / 'segments').mkdir(parents=True, exist_ok=True)
+    (root / 'tts' / 'seg_001.wav').write_bytes(_make_wav_bytes(0.5))
+
+    navoiy_calls = []
+    gemini_tts_calls = []
+
+    monkeypatch.setattr(
+        navoiy_tts,
+        'synthesize_navoiy_segment',
+        lambda text, ref_wav, perf=None, gender='unknown', age_group='unknown': (
+            navoiy_calls.append((text, Path(ref_wav).name, gender, age_group)) or (_make_wav_bytes(0.4), {'durationSeconds': 0.4})
+        ),
+    )
+    monkeypatch.setattr(quality_control, 'time_stretch', lambda src, dst, tempo, pitch_semitones=0.0: dst.write_bytes(src.read_bytes()))
+
+    ctx = SimpleNamespace(
+        doc={
+            'ttsProvider': 'navoiy',
+            'voiceAssignments': {'SPK_1': {'voice': 'SPK_1', 'model': 'navoiy-tts', 'gender': 'female', 'ageGroup': 'young'}},
+        },
+        generate=lambda r, model, payload: gemini_tts_calls.append(model),
+    )
+    repaired = quality_control._repair_segment(
+        root, ctx, {'id': 'seg_001', 'start': 0.2, 'end': 1.2, 'text': 'Salom'}, None, 'SPK_1', 'navoiy-tts', [], age_group='young', gender='female'
+    )
+    assert repaired is True
+    assert len(navoiy_calls) == 1
+    assert len(gemini_tts_calls) == 0
+
+
+def test_missing_navoiy_weights_raises_explicit_error(tmp_path, monkeypatch):
+    navoiy_runtime.load_navoiy_tts.cache_clear()
+    monkeypatch.setattr(navoiy_runtime.settings, 'navoiy_model_dir', tmp_path / 'missing_navoiy')
+    with pytest.raises(RuntimeError, match='Navoiy TTS model directory not found'):
+        navoiy_runtime.load_navoiy_tts()
+    navoiy_runtime.load_navoiy_tts.cache_clear()

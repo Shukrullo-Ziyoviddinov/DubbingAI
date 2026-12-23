@@ -62,19 +62,27 @@ def _pick_voice(available: list[str], gender: str, age_group: str, description: 
     return preferred, rationale
 
 
-def cast(speakers, existing, model):
+def cast(speakers, existing, model, provider='gemini'):
     result=dict(existing or {})
     used={v['voice'] for v in result.values()}
     for speaker in speakers:
         identity=speaker['id']
         if identity in result:
             continue
-        available=[voice for voice in VOICE_STYLES if voice not in used]
-        if not available:
-            raise ValueError('Distinct prebuilt voices exhausted; manual casting required')
         description=speaker.get('description','').lower()
         gender=speaker.get('gender','unknown')
         age_group=speaker.get('ageGroup','unknown')
+        if provider == 'navoiy':
+            result[identity]=dict(voice=identity,model=model or 'navoiy-tts',source='suggested',
+                gender=gender,ageGroup=age_group,
+                pitchShiftSemitones=2.5 if age_group=='child' else 0.0,
+                rationale='Zero-shot Navoiy TTS speaker reference + age/emotion cues',
+                originalDescription=speaker.get('description',''),pronunciationReviewed=True,
+                updatedAt=datetime.now(UTC).isoformat())
+            continue
+        available=[voice for voice in VOICE_STYLES if voice not in used]
+        if not available:
+            raise ValueError('Distinct prebuilt voices exhausted; manual casting required')
         preferred,rationale=_pick_voice(available,gender,age_group,description)
         result[identity]=dict(voice=preferred,model=model,source='suggested',
             gender=gender,ageGroup=age_group,
@@ -88,9 +96,11 @@ def cast(speakers, existing, model):
 
 def assign(path,context):
     speakers=context.results['detecting_speakers']['output']['speakers']
-    mapping=cast(speakers,context.doc.get('voiceAssignments'),settings.gemini_tts_model)
+    provider=context.doc.get('ttsProvider') or settings.tts_provider
+    model='navoiy-tts' if provider=='navoiy' else settings.gemini_tts_model
+    mapping=cast(speakers,context.doc.get('voiceAssignments'),model,provider=provider)
     context.save(voiceAssignments=mapping)
-    return dict(speakerCount=len(mapping),manualReviewRequired=True)
+    return dict(speakerCount=len(mapping),manualReviewRequired=provider!='navoiy',provider=provider)
 
 
 def sample(workspace, model, voice):

@@ -228,10 +228,23 @@ def _condense_and_resynthesize(
         raise ValueError('Invalid condensed segment ID or empty text')
 
     updated_seg = {**seg, 'text': condensed.shortText.strip()}
-    age_group = ((context.doc.get('voiceAssignments') or {}).get(tts_item.get('speakerId', '')) or {}).get('ageGroup', 'unknown')
-    tts_payload, _ = build_tts_payload(updated_seg, perf, voice, model_tts, age_group=age_group)
-    tts_resp = context.generate(root, model_tts, tts_payload)
-    raw_wav, meta = decode_tts_audio(tts_resp)
+    speaker_id = tts_item.get('speakerId', 'UNKNOWN')
+    assigned = (context.doc.get('voiceAssignments') or {}).get(speaker_id) or {}
+    age_group = assigned.get('ageGroup', 'unknown')
+    gender = assigned.get('gender', 'unknown')
+    provider = context.doc.get('ttsProvider') or settings.tts_provider
+    if provider == 'navoiy' or model_tts == 'navoiy-tts':
+        from app.services.navoiy_tts import extract_speaker_references, synthesize_navoiy_segment
+
+        refs = extract_speaker_references(root)
+        ref_wav = refs.get(speaker_id) or refs.get('UNKNOWN')
+        raw_wav, meta = synthesize_navoiy_segment(
+            updated_seg['text'], ref_wav, perf=perf, gender=gender, age_group=age_group
+        )
+    else:
+        tts_payload, _ = build_tts_payload(updated_seg, perf, voice, model_tts, age_group=age_group)
+        tts_resp = context.generate(root, model_tts, tts_payload)
+        raw_wav, meta = decode_tts_audio(tts_resp)
     tmp_wav = wav_path.with_suffix('.tmp')
     tmp_wav.write_bytes(raw_wav)
     tmp_wav.replace(wav_path)

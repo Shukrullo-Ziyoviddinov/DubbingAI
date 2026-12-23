@@ -9,6 +9,7 @@ class JobInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     sourceLanguage: str = Field("auto", pattern="^(auto|[a-z]{2})$")
     targetLanguage: str = Field("uz", pattern="^[a-z]{2}$")
+    ttsProvider: Literal["gemini", "navoiy"] = "gemini"
 
 
 class AudioTrack(BaseModel):

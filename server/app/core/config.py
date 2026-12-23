@@ -30,6 +30,10 @@ class Settings(BaseSettings):
     gemini_transcription_model: str = ""
     gemini_analysis_model: str = ""
     gemini_tts_model: str = ""
+    tts_provider: Literal["gemini", "navoiy"] = "gemini"
+    navoiy_model_dir: Path = Path("ai_models/navoiy-tts")
+    navoiy_base_model_dir: Path = Path("ai_models/CosyVoice2-0.5B")
+    navoiy_cosyvoice_dir: Path = Path("ai_models/CosyVoice")
     audio_device: Literal["auto", "cpu", "cuda"] = "auto"
     audio_separator_provider: str = "local"
     audio_separator_model: str = ""
