@@ -62,9 +62,15 @@ def _pick_voice(available: list[str], gender: str, age_group: str, description: 
     return preferred, rationale
 
 
-def cast(speakers, existing, model, provider='gemini'):
+def cast(speakers, existing, model, provider='gemini', defaults=None):
     result=dict(existing or {})
     used={v['voice'] for v in result.values()}
+    navoiy_all = None
+    if provider == 'navoiy':
+        from app.services.navoiy_tts import all_navoiy_voices
+
+        navoiy_all = all_navoiy_voices()
+    defaults = defaults or {}
     for speaker in speakers:
         identity=speaker['id']
         if identity in result:
@@ -73,9 +79,18 @@ def cast(speakers, existing, model, provider='gemini'):
         gender=speaker.get('gender','unknown')
         age_group=speaker.get('ageGroup','unknown')
         if provider == 'navoiy':
-            result[identity]=dict(voice=identity,model=model or 'navoiy-tts',source='suggested',
+            chosen = (defaults.get('child') if age_group == 'child' else None) or defaults.get(gender)
+            if chosen and chosen in navoiy_all:
+                default_voice = chosen
+            else:
+                default_voice = 'navoiy_male_young' if gender == 'male' and age_group != 'child' else 'navoiy_clone'
+            profile = navoiy_all.get(default_voice) or {}
+            pitch = float(profile.get('pitchShiftSemitones', 2.5 if age_group == 'child' else 0.0))
+            if age_group == 'child' and pitch == 0.0:
+                pitch = 2.5
+            result[identity]=dict(voice=default_voice,model=model or 'navoiy-tts',source='suggested',
                 gender=gender,ageGroup=age_group,
-                pitchShiftSemitones=2.5 if age_group=='child' else 0.0,
+                pitchShiftSemitones=pitch,
                 rationale='Zero-shot Navoiy TTS speaker reference + age/emotion cues',
                 originalDescription=speaker.get('description',''),pronunciationReviewed=True,
                 updatedAt=datetime.now(UTC).isoformat())
@@ -98,7 +113,7 @@ def assign(path,context):
     speakers=context.results['detecting_speakers']['output']['speakers']
     provider=context.doc.get('ttsProvider') or settings.tts_provider
     model='navoiy-tts' if provider=='navoiy' else settings.gemini_tts_model
-    mapping=cast(speakers,context.doc.get('voiceAssignments'),model,provider=provider)
+    mapping=cast(speakers,context.doc.get('voiceAssignments'),model,provider=provider,defaults=context.doc.get('navoiyVoices'))
     context.save(voiceAssignments=mapping)
     return dict(speakerCount=len(mapping),manualReviewRequired=provider!='navoiy',provider=provider)
 

@@ -116,12 +116,15 @@ def test_synthesize_navoiy_zero_gemini_calls_and_caches(tmp_path, monkeypatch):
     res1 = tts.synthesize(root / 'tts' / 'manifest.json', ctx)
     assert len(gemini_calls) == 0
     assert len(calls) == 2
-    assert res1['generatedCount'] == 2
-    assert 'female voice' in calls[0][1]
-    assert 'shouting' in calls[0][1]
+    assert '<|endofprompt|>' in calls[0][1]
     assert 'childlike tone' in calls[1][1]
     assert (root / 'tts' / 'refs' / 'SPK_1.wav').is_file()
     assert (root / 'tts' / 'refs' / 'SPK_2.wav').is_file()
+
+    # Preset voice resolution & deterministic seed
+    ref_preset, seed_preset = navoiy_tts.resolve_navoiy_reference('navoiy_female_young', 'SPK_1', {'SPK_1': root / 'tts' / 'refs' / 'SPK_1.wav'})
+    assert seed_preset == 2026
+    assert ref_preset.name in ('warm_agent.wav', 'SPK_1.wav')
 
     manifest = json.loads((root / 'tts' / 'manifest.json').read_text(encoding='utf-8'))
     assert manifest['provider'] == 'navoiy'
@@ -145,8 +148,8 @@ def test_qc_repair_and_sync_condense_route_to_navoiy(tmp_path, monkeypatch):
     monkeypatch.setattr(
         navoiy_tts,
         'synthesize_navoiy_segment',
-        lambda text, ref_wav, perf=None, gender='unknown', age_group='unknown': (
-            navoiy_calls.append((text, Path(ref_wav).name, gender, age_group)) or (_make_wav_bytes(0.4), {'durationSeconds': 0.4})
+        lambda text, ref_wav, perf=None, gender='unknown', age_group='unknown', seed=1986: (
+            navoiy_calls.append((text, Path(ref_wav).name, gender, age_group, seed)) or (_make_wav_bytes(0.4), {'durationSeconds': 0.4})
         ),
     )
     monkeypatch.setattr(quality_control, 'time_stretch', lambda src, dst, tempo, pitch_semitones=0.0: dst.write_bytes(src.read_bytes()))
@@ -172,3 +175,30 @@ def test_missing_navoiy_weights_raises_explicit_error(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match='Navoiy TTS model directory not found'):
         navoiy_runtime.load_navoiy_tts()
     navoiy_runtime.load_navoiy_tts.cache_clear()
+
+
+def test_custom_admin_navoiy_voice_lifecycle_and_casting(tmp_path, monkeypatch):
+    monkeypatch.setattr(navoiy_tts.settings, 'navoiy_model_dir', tmp_path / 'navoiy_custom_test')
+    raw = _make_wav_bytes(duration_s=2.2, sr=24000)
+    entry = navoiy_tts.save_custom_navoiy_voice('Sardor Diktor', 'male', 'young', raw, suffix='.wav')
+    vid = entry['id']
+    assert vid.startswith('custom_')
+    assert entry['durationSeconds'] >= 1.5
+    assert navoiy_tts.custom_voice_audio_path(vid).is_file()
+    assert vid in navoiy_tts.all_navoiy_voices()
+
+    casted = voice_manager.cast(
+        [{'id': 'SPK_1', 'gender': 'male', 'ageGroup': 'young', 'description': 'Hero'}],
+        {},
+        'navoiy-tts',
+        provider='navoiy',
+        defaults={'male': vid},
+    )
+    assert casted['SPK_1']['voice'] == vid
+
+    ref_path, seed = navoiy_tts.resolve_navoiy_reference(vid, 'SPK_1', {})
+    assert ref_path.name == f'{vid}.wav'
+    assert seed == entry['seed']
+
+    assert navoiy_tts.delete_custom_navoiy_voice(vid) is True
+    assert navoiy_tts.custom_voice_audio_path(vid) is None

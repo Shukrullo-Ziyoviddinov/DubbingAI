@@ -29,6 +29,7 @@ export default function DubbingPage() {
   const {health, job, busy, action, error, send, remove, sending, percent, cancel} = useDubbingJob()
   const [source, setSource] = useState('auto')
   const [ttsProvider, setTtsProvider] = useState('gemini')
+  const [navoiyVoices, setNavoiyVoices] = useState({male: 'navoiy_male_young', female: 'navoiy_clone'})
   const [selection, setSelection] = useState(null)
   const tracks = job?.video?.tracks ?? []
   const track = (selection?.id === job?.jobId ? selection?.index : null) ??
@@ -43,7 +44,12 @@ export default function DubbingPage() {
   return <>
     <Sidebar active={page} onChange={setPage}/>
     <div className="workspace">
-    <Header health={health}/>
+    <Header
+      health={health}
+      access={access}
+      page={page}
+      onAdminClick={()=>{const next = page === 'admin' ? 'dubbing' : 'admin'; setPage(next); location.hash = next}}
+    />
     {page === 'admin' && <main><AdminPanel/></main>}
     {['subtitles','speech'].includes(page) && <main>
       <section className="coming-soon"><span className="feature-tag">Tez kunda</span>
@@ -65,6 +71,24 @@ export default function DubbingPage() {
             onChange={setTtsProvider}
             disabled={!!job || busy}
           />
+          {activeProvider === 'navoiy' && !done && voiceCatalog.length > 0 && (
+            <div className="track">
+              <Dropdown
+                label="Erkak qahramonlar ovozi"
+                disabled={busy}
+                value={navoiyVoices.male}
+                onChange={v => setNavoiyVoices(prev => ({...prev, male: v}))}
+                options={voiceCatalog.filter(v => v.gender !== 'female').map(v => ({value: v.name, label: v.isCustom ? `${v.style} (Admin)` : v.style}))}
+              />
+              <Dropdown
+                label="Ayol qahramonlar ovozi"
+                disabled={busy}
+                value={navoiyVoices.female}
+                onChange={v => setNavoiyVoices(prev => ({...prev, female: v}))}
+                options={voiceCatalog.filter(v => v.gender !== 'male').map(v => ({value: v.name, label: v.isCustom ? `${v.style} (Admin)` : v.style}))}
+              />
+            </div>
+          )}
           {done && current && <div className="track">
             <Dropdown label="Original audio trek" disabled={busy || active} value={track}
               onChange={index=>setSelection({id:job.jobId,index})}
@@ -77,7 +101,7 @@ export default function DubbingPage() {
               {job.cancelRequested ? 'To‘xtatilmoqda…' : 'Dublajni bekor qilish'}
             </button> :
             !done ? <button disabled={!ready || !file || busy}
-              onClick={()=>send({sourceLanguage:source,targetLanguage:'uz',ttsProvider}, file)}>
+              onClick={()=>send({sourceLanguage:source,targetLanguage:'uz',ttsProvider,navoiyVoices:ttsProvider==='navoiy'?navoiyVoices:{}}, file)}>
               {busy ? 'Kuting…' : 'Dublaj qilish'}
             </button> :
             canStart && <button disabled={busy || !ready} onClick={()=>action(track == null ? 'start' : 'start?track='+track)}>

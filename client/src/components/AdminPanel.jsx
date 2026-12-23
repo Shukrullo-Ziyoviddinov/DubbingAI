@@ -1,16 +1,63 @@
 import { useState } from 'react'
-import { api } from '../services/api'
+import { API_BASE, api } from '../services/api'
 
 export default function AdminPanel() {
   const [password, setPassword] = useState('')
   const [authed, setAuthed] = useState(false)
   const [items, setItems] = useState([])
+  const [voices, setVoices] = useState([])
+  const [vName, setVName] = useState('')
+  const [vGender, setVGender] = useState('male')
+  const [vAge, setVAge] = useState('young')
+  const [vFile, setVFile] = useState(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
   async function loadRequests(pwd) {
-    const res = await api('admin/requests', 'GET', undefined, 15000, {'X-Admin-Password': pwd})
-    setItems(res.requests || [])
+    const [reqRes, voiceRes] = await Promise.all([
+      api('admin/requests', 'GET', undefined, 15000, {'X-Admin-Password': pwd}),
+      api('admin/navoiy/voices', 'GET', undefined, 15000, {'X-Admin-Password': pwd}).catch(()=>({voices:[]})),
+    ])
+    setItems(reqRes.requests || [])
+    setVoices(voiceRes.voices || [])
+  }
+
+  async function uploadVoice(e) {
+    e.preventDefault()
+    if (!vFile || !vName.trim()) return
+    setBusy(true); setError('')
+    try {
+      const form = new FormData()
+      form.append('name', vName.trim())
+      form.append('gender', vGender)
+      form.append('ageGroup', vAge)
+      form.append('audio', vFile)
+      const res = await fetch(API_BASE + '/api/admin/navoiy/voices', {
+        method: 'POST',
+        headers: {'X-Admin-Password': password},
+        body: form,
+      })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.detail || 'Ovoz yuklanmadi')
+      setVName(''); setVFile(null)
+      await loadRequests(password)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function deleteVoice(id) {
+    setBusy(true); setError('')
+    try {
+      await api(`admin/navoiy/voices/${id}`, 'DELETE', undefined, 15000, {'X-Admin-Password': password})
+      await loadRequests(password)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
   }
 
   async function login(e) {
@@ -72,6 +119,44 @@ export default function AdminPanel() {
           <span className={`badge badge-${item.status}`}>{labels[item.status] ?? item.status}</span>
           {item.status !== 'approved' && <button disabled={busy} onClick={()=>act(item.deviceId, 'approve')}>Tasdiqlash</button>}
           {item.status !== 'revoked' && <button className="remove" disabled={busy} onClick={()=>act(item.deviceId, 'revoke')}>Bloklash</button>}
+        </div>
+      </div>)}
+    </div>
+
+    <div className="row" style={{marginTop:24}}>
+      <h2>Navoiy TTS maxsus ovozlari</h2>
+    </div>
+    <p>3–10 soniyalik toza diktor ovozini yuklang. Navoiy TTS dublajida tanlash mumkin bo‘ladi.</p>
+    <form className="gate-form" onSubmit={uploadVoice}>
+      <label>Ovoz nomi
+        <input type="text" required value={vName} onChange={e=>setVName(e.target.value)} placeholder="Masalan: Sardor diktor"/>
+      </label>
+      <label>Jinsi
+        <select value={vGender} onChange={e=>setVGender(e.target.value)}>
+          <option value="male">Erkak</option>
+          <option value="female">Ayol</option>
+        </select>
+      </label>
+      <label>Yoshi
+        <select value={vAge} onChange={e=>setVAge(e.target.value)}>
+          <option value="young">Yosh</option>
+          <option value="adult">Katta</option>
+          <option value="child">Bola</option>
+        </select>
+      </label>
+      <label>Audio namuna (WAV, MP3, M4A)
+        <input type="file" accept="audio/*" required onChange={e=>setVFile(e.target.files?.[0] || null)}/>
+      </label>
+      <button type="submit" disabled={busy || !vFile || !vName.trim()}>{busy ? 'Yuklanmoqda…' : 'Ovozni saqlash'}</button>
+    </form>
+    <div className="admin-list" style={{marginTop:14}}>
+      {voices.map(v=><div className="admin-row" key={v.id}>
+        <div>
+          <b>{v.label}</b> · <span>{v.gender === 'female' ? 'Ayol' : 'Erkak'} · {v.durationSeconds}s</span>
+          {v.audioUrl && <div style={{marginTop:6}}><audio controls src={API_BASE + v.audioUrl} style={{height:32}}/></div>}
+        </div>
+        <div className="admin-actions">
+          <button className="remove" disabled={busy} onClick={()=>deleteVoice(v.id)}>O‘chirish</button>
         </div>
       </div>)}
     </div>

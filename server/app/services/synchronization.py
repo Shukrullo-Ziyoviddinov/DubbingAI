@@ -234,12 +234,12 @@ def _condense_and_resynthesize(
     gender = assigned.get('gender', 'unknown')
     provider = context.doc.get('ttsProvider') or settings.tts_provider
     if provider == 'navoiy' or model_tts == 'navoiy-tts':
-        from app.services.navoiy_tts import extract_speaker_references, synthesize_navoiy_segment
+        from app.services.navoiy_tts import extract_speaker_references, resolve_navoiy_reference, synthesize_navoiy_segment
 
         refs = extract_speaker_references(root)
-        ref_wav = refs.get(speaker_id) or refs.get('UNKNOWN')
+        ref_wav, ref_seed = resolve_navoiy_reference(voice, speaker_id, refs)
         raw_wav, meta = synthesize_navoiy_segment(
-            updated_seg['text'], ref_wav, perf=perf, gender=gender, age_group=age_group
+            updated_seg['text'], ref_wav, perf=perf, gender=gender, age_group=age_group, seed=ref_seed
         )
     else:
         tts_payload, _ = build_tts_payload(updated_seg, perf, voice, model_tts, age_group=age_group)

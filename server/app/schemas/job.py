@@ -10,6 +10,7 @@ class JobInput(BaseModel):
     sourceLanguage: str = Field("auto", pattern="^(auto|[a-z]{2})$")
     targetLanguage: str = Field("uz", pattern="^[a-z]{2}$")
     ttsProvider: Literal["gemini", "navoiy"] = "gemini"
+    navoiyVoices: dict[str, str] = Field(default_factory=dict)
 
 
 class AudioTrack(BaseModel):

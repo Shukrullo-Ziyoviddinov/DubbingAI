@@ -272,7 +272,12 @@ def synthesize(path: Path, context) -> dict:
     default_model = 'navoiy-tts' if provider == 'navoiy' else settings.gemini_tts_model
     navoiy_refs = None
     if provider == 'navoiy':
-        from app.services.navoiy_tts import build_navoiy_instruction, extract_speaker_references, synthesize_navoiy_segment
+        from app.services.navoiy_tts import (
+            build_navoiy_instruction,
+            extract_speaker_references,
+            resolve_navoiy_reference,
+            synthesize_navoiy_segment,
+        )
 
         navoiy_refs = extract_speaker_references(root)
     results = []
@@ -294,9 +299,10 @@ def synthesize(path: Path, context) -> dict:
 
         if provider == 'navoiy':
             model = 'navoiy-tts'
-            voice = speaker_id
+            voice = assigned.get('voice') or 'navoiy_clone'
+            ref_wav, ref_seed = resolve_navoiy_reference(voice, speaker_id, navoiy_refs)
             instruction = build_navoiy_instruction(perf, gender=gender, age_group=age_group)
-            key = _cache_key(model, voice, seg['text'].strip(), instruction, {'provider': 'navoiy'}, provider='navoiy')
+            key = _cache_key(model, f'{speaker_id}:{voice}:{ref_seed}', seg['text'].strip(), instruction, {'provider': 'navoiy'}, provider='navoiy')
         else:
             payload, prompt = build_tts_payload(seg, perf, voice, model, age_group=age_group)
             gen_config = payload['generationConfig']
@@ -324,9 +330,8 @@ def synthesize(path: Path, context) -> dict:
 
         try:
             if provider == 'navoiy':
-                ref_wav = navoiy_refs.get(speaker_id) or navoiy_refs.get('UNKNOWN')
                 raw_wav, meta = synthesize_navoiy_segment(
-                    seg['text'], ref_wav, perf=perf, gender=gender, age_group=age_group
+                    seg['text'], ref_wav, perf=perf, gender=gender, age_group=age_group, seed=ref_seed
                 )
             else:
                 response = context.generate(root, model, payload)

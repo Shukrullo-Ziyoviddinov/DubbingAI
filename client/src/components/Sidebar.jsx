@@ -1,8 +1,7 @@
 const items = [
   {id:'dubbing', label:'Dublyaj', description:'Videoga yangi ovoz', icon:'M4 5h16v14H4z M9 5v14 M4 10h5 M4 14h5 M13 10l4 2-4 2z'},
   {id:'subtitles', label:'Subtitr', description:'Video uchun matn', icon:'M3 6h18v12H3z M6 11h4 M6 14h4 M13 11h5 M13 14h5'},
-  {id:'speech', label:'Matndan ovoz', description:'Matnni ovozlashtirish', icon:'M7 4h10v10H7z M4 11v3a8 8 0 0 0 16 0v-3 M12 22v-4'},
-  {id:'admin', label:'Admin', description:'Ruxsatlarni boshqarish', icon:'M12 3l7 4v5c0 5-3.5 8.5-7 9.5-3.5-1-7-4.5-7-9.5V7l7-4z'}
+  {id:'speech', label:'Matndan ovoz', description:'Matnni ovozlashtirish', icon:'M7 4h10v10H7z M4 11v3a8 8 0 0 0 16 0v-3 M12 22v-4'}
 ]
 
 export default function Sidebar({active, onChange}) {

@@ -155,12 +155,13 @@ def _repair_segment(root: Path, context, seg: dict, perf: dict | None, voice: st
     sync_path = root / 'sync/segments' / f'{sid}.wav'
     provider = context.doc.get('ttsProvider') or settings.tts_provider
     if provider == 'navoiy' or model == 'navoiy-tts':
-        from app.services.navoiy_tts import extract_speaker_references, synthesize_navoiy_segment
+        from app.services.navoiy_tts import extract_speaker_references, resolve_navoiy_reference, synthesize_navoiy_segment
 
         refs = extract_speaker_references(root)
-        ref_wav = refs.get(voice) or refs.get('UNKNOWN')
+        sp_id = seg.get('speakerIds', ['UNKNOWN'])[0] if seg.get('speakerIds') else 'UNKNOWN'
+        ref_wav, ref_seed = resolve_navoiy_reference(voice, sp_id, refs)
         raw_wav, meta = synthesize_navoiy_segment(
-            seg['text'], ref_wav, perf=perf, gender=gender, age_group=age_group
+            seg['text'], ref_wav, perf=perf, gender=gender, age_group=age_group, seed=ref_seed
         )
     else:
         payload, _ = build_tts_payload(seg, perf, voice, model, age_group=age_group)

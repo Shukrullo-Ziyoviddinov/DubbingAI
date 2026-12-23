@@ -1,11 +1,20 @@
 from datetime import datetime, UTC
+from pathlib import Path
 from uuid import UUID
-from fastapi import APIRouter,Depends,HTTPException,Request
+from fastapi import APIRouter,Depends,File,Form,HTTPException,Request,UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel,Field
+from app.api.access import _require_admin
 from app.api.jobs import existing
 from app.core.database import collection
 from app.services.cleanup_service import SCOPE
+from app.services.navoiy_tts import (
+    all_navoiy_voices,
+    custom_voice_audio_path,
+    delete_custom_navoiy_voice,
+    list_custom_navoiy_voices,
+    save_custom_navoiy_voice,
+)
 from app.services.voice_manager import VOICE_STYLES,sample
 from app.services.gemini_client import AIError
 
@@ -15,27 +24,109 @@ router=APIRouter(prefix='/api')
 class VoiceChange(BaseModel):
     voice: str
     revision: int = Field(ge=0)
+    gender: str | None = None
 
 
 @router.get('/voices')
-def catalog():
-    return dict(voices=[dict(name=name,style=style) for name,style in VOICE_STYLES.items()],
+def catalog(provider: str = 'gemini'):
+    if provider == 'navoiy':
+        voices_map = all_navoiy_voices()
+        return dict(
+            provider='navoiy',
+            voices=[
+                dict(
+                    name=name,
+                    style=info['label'],
+                    gender=info['gender'],
+                    ageGroup=info['ageGroup'],
+                    isCustom=bool(info.get('isCustom')),
+                    durationSeconds=info.get('durationSeconds'),
+                    audioUrl=f'/api/voices/navoiy/{name}/audio' if info.get('isCustom') else None,
+                )
+                for name, info in voices_map.items()
+            ],
+        )
+    return dict(provider='gemini', voices=[dict(name=name,style=style) for name,style in VOICE_STYLES.items()],
                 source='https://ai.google.dev/gemini-api/docs/speech-generation',verifiedAt='2026-12-22')
+
+
+@router.get('/voices/navoiy/{voice_id}/audio')
+def get_custom_navoiy_audio(voice_id: str):
+    path = custom_voice_audio_path(voice_id)
+    if not path:
+        raise HTTPException(404, 'Ovoz fayli topilmadi')
+    return FileResponse(path, media_type='audio/wav')
+
+
+@router.get('/admin/navoiy/voices', dependencies=[Depends(_require_admin)])
+def admin_list_navoiy_voices():
+    items = list_custom_navoiy_voices()
+    return dict(
+        voices=[
+            {**it, 'audioUrl': f'/api/voices/navoiy/{it["id"]}/audio'}
+            for it in items
+        ]
+    )
+
+
+@router.post('/admin/navoiy/voices', dependencies=[Depends(_require_admin)])
+async def admin_upload_navoiy_voice(
+    name: str = Form(...),
+    gender: str = Form('male'),
+    ageGroup: str = Form('young'),
+    audio: UploadFile = File(...),
+):
+    raw = await audio.read()
+    suffix = Path(audio.filename or 'voice.wav').suffix or '.wav'
+    try:
+        entry = save_custom_navoiy_voice(name, gender, ageGroup, raw, suffix=suffix)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+    except Exception as exc:
+        raise HTTPException(500, f'Audioni qayta ishlashda xatolik: {exc}')
+    return {**entry, 'audioUrl': f'/api/voices/navoiy/{entry["id"]}/audio'}
+
+
+@router.delete('/admin/navoiy/voices/{voice_id}', dependencies=[Depends(_require_admin)])
+def admin_delete_navoiy_voice(voice_id: str):
+    if not delete_custom_navoiy_voice(voice_id):
+        raise HTTPException(404, 'Ovoz topilmadi')
+    return dict(deleted=True, id=voice_id)
 
 
 @router.patch('/jobs/{job_id}/voices/{speaker_id}')
 def change(speaker_id:str,body:VoiceChange,doc=Depends(existing),jobs=Depends(collection)):
-    if body.voice not in VOICE_STYLES:
+    provider = doc.get('ttsProvider') or 'gemini'
+    navoiy_map = all_navoiy_voices() if provider == 'navoiy' else {}
+    if provider == 'navoiy':
+        if body.voice not in navoiy_map:
+            raise HTTPException(422,'Navoiy ovozi topilmadi')
+    elif body.voice not in VOICE_STYLES:
         raise HTTPException(422,'Ovoz topilmadi')
     mapping=dict(doc.get('voiceAssignments',{}))
     if speaker_id not in mapping:
         raise HTTPException(404,'Gapiruvchi topilmadi')
-    if doc['status'] not in ('ready','failed','cancelled'):
+    if doc['status'] not in ('ready','failed','cancelled','completed'):
         raise HTTPException(409,'Avval faol jarayonni to‘xtating')
-    if any(key!=speaker_id and value['voice']==body.voice for key,value in mapping.items()):
+    if provider != 'navoiy' and any(key!=speaker_id and value['voice']==body.voice for key,value in mapping.items()):
         raise HTTPException(409,'Bu ovoz boshqa personajga biriktirilgan')
-    mapping[speaker_id]={**mapping[speaker_id], 'voice':body.voice,'source':'manual',
-                        'pronunciationReviewed':False,'updatedAt':datetime.now(UTC).isoformat()}
+    updated_entry = {
+        **mapping[speaker_id],
+        'voice': body.voice,
+        'source': 'manual',
+        'pronunciationReviewed': provider == 'navoiy',
+        'updatedAt': datetime.now(UTC).isoformat(),
+    }
+    if provider == 'navoiy':
+        profile = navoiy_map[body.voice]
+        if profile['gender'] != 'unknown':
+            updated_entry['gender'] = profile['gender']
+        if profile['ageGroup'] != 'unknown':
+            updated_entry['ageGroup'] = profile['ageGroup']
+        updated_entry['pitchShiftSemitones'] = profile['pitchShiftSemitones']
+    if body.gender in ('female', 'male', 'unknown'):
+        updated_entry['gender'] = body.gender
+    mapping[speaker_id] = updated_entry
     revision=doc.get('voiceRevision',0)
     if revision!=body.revision:
         raise HTTPException(409,'Ovozlar yangilangan. Sahifani yangilang.')

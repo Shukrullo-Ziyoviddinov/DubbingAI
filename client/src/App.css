@@ -93,7 +93,16 @@ a:focus-visible,button:focus-visible{outline:3px solid #48a88d;outline-offset:3p
 .gate-card{max-width:560px}
 .gate-form{display:grid;gap:16px;margin-top:20px}
 .gate-form label{display:grid;gap:6px;font-weight:600;font-size:14px;color:#213c45}
-.gate-form input{padding:12px 14px;border:1px solid #d8e2e6;border-radius:10px;font-size:14px}
+.gate-form input,.gate-form select{padding:12px 14px;border:1px solid #d8e2e6;border-radius:10px;font-size:14px;background:#fff}
+.user-chip{display:flex;align-items:center;gap:9px;padding:5px 12px 5px 6px;border:1px solid #dfe7e8;border-radius:999px;background:#fff}
+.user-avatar{width:30px;height:30px;border-radius:50%;background:#08675f;color:#fff;font-weight:700;font-size:13px;display:grid;place-items:center;flex-shrink:0}
+.user-meta{display:grid;line-height:1.15;text-align:left}
+.user-meta b{font-size:13px;color:#213c45}
+.user-meta small{font-size:11px;color:#687b82;gap:0}
+.bar-admin{width:auto;display:inline-flex;align-items:center;gap:7px;padding:8px 14px;margin:0;border-radius:999px;border:1px solid #d8e2e6;background:#fff;color:#213c45;font-size:13px;font-weight:600}
+.bar-admin:hover{background:#f2f8f5;border-color:#83b8a8;color:#08675f}
+.bar-admin.active{background:#08675f;border-color:#08675f;color:#fff}
+.bar-admin svg{width:16px;height:16px}
 .admin-card{max-width:860px}
 .refresh-btn{width:auto;padding:8px 14px}
 .admin-list{display:grid;gap:12px;margin-top:20px}
