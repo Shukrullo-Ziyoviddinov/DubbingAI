@@ -75,9 +75,20 @@ NAVOIY_VOICE_PROFILES: dict[str, dict] = {
 }
 
 
+_VALID_EMOTION_TAGS = (
+    'xotirjam', 'xursand', "g'amgin", 'jahldor', "qo'rqqan",
+    'hayratda', 'pichirlab', 'mehribon', 'charchagan', 'kinoyali',
+)
+_TAG_PATTERN = re.compile(
+    r'\[(' + '|'.join(re.escape(t) for t in _VALID_EMOTION_TAGS) + r')\](.*?)\[/\1\]',
+    re.DOTALL | re.IGNORECASE,
+)
+
+
 def normalize_uzbek_text(text: str) -> str:
     """Normalize Uzbek text for Navoiy TTS using straight apostrophe (U+0027) matching training corpus."""
-    text = re.sub(r"\s*\[[^\]]+\]\s*", " ", text)
+    # Preserve CosyVoice2 special tokens [laughter] and [breath]; strip any other bracketed tags.
+    text = re.sub(r'\s*\[(?!laughter\]|breath\])[^\]]+\]\s*', ' ', text, flags=re.IGNORECASE)
     try:
         import sys
 
@@ -90,6 +101,36 @@ def normalize_uzbek_text(text: str) -> str:
     except Exception:
         text = re.sub(r"[‘’`ʼʻ]", "'", text)
         return re.sub(r"\s+", " ", text).strip()
+
+
+def parse_navoiy_emotion_spans(text: str) -> list[tuple[str, str | None]]:
+    """Split annotated Uzbek text into [(sub_text, emotion_tag_or_None), ...], merging tiny fragments."""
+    raw_spans: list[tuple[str, str | None]] = []
+    pos = 0
+    for m in _TAG_PATTERN.finditer(text):
+        if m.start() > pos:
+            plain = text[pos:m.start()].strip()
+            if plain:
+                raw_spans.append((plain, None))
+        inner = m.group(2).strip()
+        if inner:
+            raw_spans.append((inner, m.group(1).lower()))
+        pos = m.end()
+    if pos < len(text):
+        tail = text[pos:].strip()
+        if tail:
+            raw_spans.append((tail, None))
+    if not raw_spans:
+        return [(text.strip(), None)] if text.strip() else []
+
+    merged: list[tuple[str, str | None]] = []
+    for sub, emo in raw_spans:
+        if merged and (len(sub.split()) < 2 or merged[-1][1] == emo):
+            prev_sub, prev_emo = merged[-1]
+            merged[-1] = (f'{prev_sub} {sub}'.strip(), prev_emo or emo)
+        else:
+            merged.append((sub, emo))
+    return merged
 
 
 def _dialogue_stem_files(root: Path) -> list[tuple[Path, float, float]]:
@@ -502,39 +543,14 @@ def _load_prompt_16k(ref_wav: Path):
     return torch.from_numpy(np.asarray(data, dtype=np.float32)).unsqueeze(0)
 
 
-def synthesize_navoiy_segment(
-    text: str,
-    ref_wav: Path,
-    perf: dict | None = None,
-    gender: str = 'unknown',
-    age_group: str = 'unknown',
-    seed: int = 1986,
-) -> tuple[bytes, dict]:
-    """Synthesize one Uzbek dubbing segment locally using Navoiy TTS (zero Gemini tokens)."""
+def _synthesize_single_span(
+    model,
+    cleaned: str,
+    instruction: str,
+    prompt_16k,
+    speed: float,
+) -> np.ndarray:
     import torch
-
-    cleaned = normalize_uzbek_text(text)
-    if not cleaned:
-        raise ValueError('Empty text for Navoiy TTS synthesis')
-    if not ref_wav.is_file():
-        raise ValueError(f'Missing speaker reference clip: {ref_wav}')
-
-    random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
-
-    model = load_navoiy_tts()
-    prompt_16k = _load_prompt_16k(ref_wav)
-    instruction = build_navoiy_instruction(perf, gender=gender, age_group=age_group)
-
-    speed = 1.0
-    if perf:
-        pace = str(perf.get('pace') or '').strip().lower()
-        if pace == 'fast':
-            speed = 1.06
-        elif pace == 'slow':
-            speed = 0.90
 
     with torch.inference_mode():
         if hasattr(model, 'inference_instruct2'):
@@ -552,12 +568,76 @@ def synthesize_navoiy_segment(
         speech = item.get('tts_speech') if isinstance(item, dict) else item
         if speech is not None:
             chunks.append(speech.squeeze().detach().cpu().numpy())
-
     if not chunks:
         raise RuntimeError('Navoiy TTS returned empty audio output')
+    return np.concatenate(chunks, axis=-1).astype(np.float32)
 
-    audio = np.concatenate(chunks, axis=-1).astype(np.float32)
+
+def _concat_with_crossfade(parts: list[np.ndarray], sample_rate: int, fade_ms: int = 25) -> np.ndarray:
+    if len(parts) == 1:
+        return parts[0]
+    fade_samples = int(sample_rate * fade_ms / 1000)
+    out = parts[0]
+    for nxt in parts[1:]:
+        n = min(fade_samples, len(out) // 3, len(nxt) // 3)
+        if n > 0:
+            w_out = np.linspace(1.0, 0.0, n, dtype=np.float32)
+            w_in = np.linspace(0.0, 1.0, n, dtype=np.float32)
+            cross = out[-n:] * w_out + nxt[:n] * w_in
+            out = np.concatenate([out[:-n], cross, nxt[n:]], axis=-1)
+        else:
+            out = np.concatenate([out, nxt], axis=-1)
+    return out
+
+
+def synthesize_navoiy_segment(
+    text: str,
+    ref_wav: Path,
+    perf: dict | None = None,
+    gender: str = 'unknown',
+    age_group: str = 'unknown',
+    seed: int = 1986,
+) -> tuple[bytes, dict]:
+    """Synthesize one Uzbek dubbing segment locally using Navoiy TTS (zero Gemini tokens)."""
+    import torch
+
+    spans = parse_navoiy_emotion_spans(text)
+    if not spans:
+        raise ValueError('Empty text for Navoiy TTS synthesis')
+    if not ref_wav.is_file():
+        raise ValueError(f'Missing speaker reference clip: {ref_wav}')
+
+    random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+    model = load_navoiy_tts()
+    prompt_16k = _load_prompt_16k(ref_wav)
+    speed = 1.0
+    if perf:
+        pace = str(perf.get('pace') or '').strip().lower()
+        if pace == 'fast':
+            speed = 1.06
+        elif pace == 'slow':
+            speed = 0.90
+
+    span_audios: list[np.ndarray] = []
+    used_instructions: list[str] = []
+    for sub_text, span_emo in spans:
+        cleaned = normalize_uzbek_text(sub_text)
+        if not cleaned:
+            continue
+        span_perf = {**(perf or {}), 'emotion': span_emo} if span_emo else perf
+        instruction = build_navoiy_instruction(span_perf, gender=gender, age_group=age_group)
+        used_instructions.append(instruction)
+        span_audios.append(_synthesize_single_span(model, cleaned, instruction, prompt_16k, speed))
+
+    if not span_audios:
+        raise ValueError('Empty text for Navoiy TTS synthesis')
+
     model_sr = int(getattr(model, 'sample_rate', NAVOIY_SAMPLE_RATE) or NAVOIY_SAMPLE_RATE)
+    audio = _concat_with_crossfade(span_audios, model_sr)
     if model_sr != NAVOIY_SAMPLE_RATE:
         audio = _resample_audio(audio, model_sr, NAVOIY_SAMPLE_RATE)
     fade = min(int(0.005 * NAVOIY_SAMPLE_RATE), len(audio) // 4)
@@ -572,6 +652,7 @@ def synthesize_navoiy_segment(
         'channels': 1,
         'durationSeconds': round(duration, 4),
         'provider': 'navoiy',
-        'instruction': instruction,
+        'instruction': used_instructions[0],
+        'spanCount': len(span_audios),
     }
     return raw_wav, meta

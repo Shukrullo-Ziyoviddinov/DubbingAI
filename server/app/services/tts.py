@@ -301,8 +301,9 @@ def synthesize(path: Path, context) -> dict:
             model = 'navoiy-tts'
             voice = assigned.get('voice') or 'navoiy_clone'
             ref_wav, ref_seed = resolve_navoiy_reference(voice, speaker_id, navoiy_refs)
+            navoiy_text = (seg.get('annotatedText') or seg['text']).strip()
             instruction = build_navoiy_instruction(perf, gender=gender, age_group=age_group)
-            key = _cache_key(model, f'{speaker_id}:{voice}:{ref_seed}', seg['text'].strip(), instruction, {'provider': 'navoiy'}, provider='navoiy')
+            key = _cache_key(model, f'{speaker_id}:{voice}:{ref_seed}', navoiy_text, instruction, {'provider': 'navoiy'}, provider='navoiy')
         else:
             payload, prompt = build_tts_payload(seg, perf, voice, model, age_group=age_group)
             gen_config = payload['generationConfig']
@@ -331,7 +332,7 @@ def synthesize(path: Path, context) -> dict:
         try:
             if provider == 'navoiy':
                 raw_wav, meta = synthesize_navoiy_segment(
-                    seg['text'], ref_wav, perf=perf, gender=gender, age_group=age_group, seed=ref_seed
+                    navoiy_text, ref_wav, perf=perf, gender=gender, age_group=age_group, seed=ref_seed
                 )
             else:
                 response = context.generate(root, model, payload)

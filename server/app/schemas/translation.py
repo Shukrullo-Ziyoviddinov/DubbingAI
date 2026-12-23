@@ -13,7 +13,9 @@ class GlossaryEntry(BaseModel):
 class TranslatedLine(BaseModel):
     model_config = ConfigDict(extra='forbid')
     segmentId: str
+    addressee: str = Field(default='', max_length=200)
     text: str = Field(min_length=1,max_length=10000)
+    annotatedText: str = Field(default='', max_length=10000)
     adaptationNote: str = Field(max_length=1000)
     needsReview: bool
 
@@ -29,6 +31,7 @@ class ReviewLine(BaseModel):
     segmentId: str
     approved: bool
     correctedText: str = Field(min_length=1,max_length=10000)
+    annotatedText: str = Field(default='', max_length=10000)
     issues: list[str] = Field(max_length=20)
 
 

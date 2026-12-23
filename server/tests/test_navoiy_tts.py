@@ -202,3 +202,34 @@ def test_custom_admin_navoiy_voice_lifecycle_and_casting(tmp_path, monkeypatch):
 
     assert navoiy_tts.delete_custom_navoiy_voice(vid) is True
     assert navoiy_tts.custom_voice_audio_path(vid) is None
+
+
+def test_navoiy_inline_emotion_spans_and_special_tokens(tmp_path, monkeypatch):
+    spans = navoiy_tts.parse_navoiy_emotion_spans(
+        "[xursand]Salom do'stim![/xursand] [pichirlab]Hozir ketamiz [laughter][/pichirlab]"
+    )
+    assert spans == [("Salom do'stim!", 'xursand'), ('Hozir ketamiz [laughter]', 'pichirlab')]
+    assert '[laughter]' in navoiy_tts.normalize_uzbek_text('Hozir ketamiz [laughter]')
+
+    ref = tmp_path / 'ref.wav'
+    ref.write_bytes(_make_wav_bytes(2.0, sr=16000))
+    calls = []
+
+    class FakeModel:
+        sample_rate = 24000
+
+        def inference_instruct2(self, text, instruction, prompt_speech_16k, stream=False, speed=1.0, text_frontend=False):
+            calls.append((text, instruction))
+            import torch
+            return [{'tts_speech': torch.zeros((1, 12000), dtype=torch.float32)}]
+
+    monkeypatch.setattr(navoiy_tts, 'load_navoiy_tts', lambda: FakeModel())
+    wav, meta = navoiy_tts.synthesize_navoiy_segment(
+        "[xursand]Salom do'stim![/xursand] [pichirlab]Hozir ketamiz.[/pichirlab]",
+        ref,
+    )
+    assert meta['spanCount'] == 2
+    assert len(calls) == 2
+    assert 'happy' in calls[0][1].lower()
+    assert 'whisper' in calls[1][1].lower()
+    assert len(wav) > 44
