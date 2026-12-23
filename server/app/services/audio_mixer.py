@@ -161,9 +161,9 @@ def mix_audio(path: Path, context) -> dict:
 
     filter_complex = (
         f'[0:a]aresample={bg_sr},aformat=channel_layouts=stereo,'
-        f'highpass=f=100,agate=threshold=0.008:ratio=3:attack=5:release=120,'
+        f'highpass=f=90,'
         f'equalizer=f=3000:t=q:w=1.2:g=1.5,'
-        f'acompressor=threshold=-18dB:ratio=3:attack=15:release=180:makeup=1.5dB'
+        f'acompressor=threshold=-18dB:ratio=2.5:attack=15:release=220:makeup=1.5dB'
         f'{reverb_filter},asplit=2[dlg_mix][dlg_sc];'
         f'[1:a]aresample={bg_sr},aformat=channel_layouts=stereo,volume={bg_trim_db}dB[bg_pre];'
         f'[bg_pre][dlg_sc]sidechaincompress=threshold=0.02:ratio=3.5:attack=40:release=350:level_sc=1[bg_ducked];'

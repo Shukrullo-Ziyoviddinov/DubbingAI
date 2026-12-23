@@ -13,8 +13,9 @@ from app.services.gemini_client import AIError, response_schema
 from app.services.tts import SAFE_ID, build_tts_payload, decode_tts_audio
 
 TARGET_SAMPLE_RATE = 24000
-MAX_NATURAL_TEMPO = 1.20
-HARD_MAX_TEMPO = 1.25
+MIN_NATURAL_TEMPO = 0.88
+MAX_NATURAL_TEMPO = 1.12
+HARD_MAX_TEMPO = 1.15
 SAME_SPEAKER_GAP = 0.03
 
 
@@ -63,8 +64,8 @@ def _refine_interval(files: list[tuple[Path, float, float]], orig_start: float, 
     if not files:
         return orig_start, orig_end, False
     total = files[-1][1] + files[-1][2]
-    win_start = max(0.0, orig_start - 0.35)
-    win_end = min(total, orig_end + 0.35)
+    win_start = max(0.0, orig_start - 0.05)
+    win_end = min(total, orig_end + 0.15)
     if win_end <= win_start + 0.1:
         return orig_start, orig_end, False
 
@@ -96,16 +97,17 @@ def _refine_interval(files: list[tuple[Path, float, float]], orig_start: float, 
         dtype=np.float32,
     )
     peak = float(np.max(rms)) if len(rms) else 0.0
-    if peak < 0.012:
+    if peak < 0.02:
         return orig_start, orig_end, False
-    active = np.where(rms >= max(0.012, peak * 0.12))[0]
+    active = np.where(rms >= max(0.02, peak * 0.20))[0]
     if not len(active):
         return orig_start, orig_end, False
 
     onset = win_start + float(active[0]) * 0.01
     offset = win_start + float(active[-1]) * 0.01 + 0.02
-    refined_start = min(max(onset, orig_start - 0.12), orig_start + 0.15)
-    refined_end = min(max(offset, refined_start + 0.15, orig_end - 0.15), orig_end + 0.15)
+    max_forward = max(orig_start, orig_end - 0.20)
+    refined_start = min(max(onset, orig_start - 0.05), min(orig_start + 0.90, max_forward))
+    refined_end = min(max(offset, refined_start + 0.15, orig_end - 0.20), orig_end + 0.15)
     return round(refined_start, 3), round(refined_end, 3), True
 
 
@@ -215,6 +217,8 @@ def _condense_and_resynthesize(
             },
         },
     )
+    if not response or not isinstance(response, dict):
+        raise ValueError('Empty condensation response')
     candidate = response.get('candidates', [{}])[0]
     if candidate.get('finishReason') != 'STOP':
         raise ValueError('Incomplete condensation response')
@@ -266,6 +270,7 @@ def align_speech(path: Path, context) -> dict:
     dialogue_files = _dialogue_files(root, context)
     prev_speaker = None
     prev_end = 0.0
+    prev_orig_end = 0.0
     max_end = float(context.doc.get('durationSeconds') or 0.0)
 
     for index, seg in enumerate(segments):
@@ -311,6 +316,8 @@ def align_speech(path: Path, context) -> dict:
             tempo = min(ratio, HARD_MAX_TEMPO)
             if ratio > MAX_NATURAL_TEMPO:
                 needs_review = True
+        elif ratio < 0.72:
+            tempo = max(ratio, MIN_NATURAL_TEMPO)
 
         speaker_id = tts_item.get('speakerId', 'UNKNOWN')
         pitch_semitones = float(((context.doc.get('voiceAssignments') or {}).get(speaker_id) or {}).get('pitchShiftSemitones', 0.0))
@@ -319,15 +326,17 @@ def align_speech(path: Path, context) -> dict:
         _trim_edge_silence(out_wav)
         aligned_duration = float(sf.info(out_wav).duration)
 
+        orig_overlapped = orig_start < prev_orig_end - 0.05
         overlap_with_prev = orig_start < prev_end
         aligned_start = orig_start
-        if overlap_with_prev and (speaker_id == prev_speaker or speaker_id == 'UNKNOWN'):
+        if overlap_with_prev and (not orig_overlapped or speaker_id == prev_speaker or speaker_id == 'UNKNOWN'):
             aligned_start = prev_end + SAME_SPEAKER_GAP
 
         aligned_end = round(aligned_start + aligned_duration, 3)
         max_end = max(max_end, aligned_end)
         prev_speaker = speaker_id
         prev_end = aligned_end
+        prev_orig_end = orig_end
 
         perf = emotions_by_id.get(seg_id) or {}
         pause_count = sum(1 for ev in perf.get('events', []) if ev.get('kind') == 'pause')
@@ -368,6 +377,10 @@ def align_speech(path: Path, context) -> dict:
             seg_audio = seg_audio.mean(axis=1)
         if sr != TARGET_SAMPLE_RATE:
             raise ValueError(f'Unexpected sample rate {sr} in {item["file"]}')
+        fade = min(len(seg_audio) // 4, int(round(0.015 * TARGET_SAMPLE_RATE)))
+        if fade > 1:
+            seg_audio[:fade] *= np.linspace(0.0, 1.0, fade, dtype=np.float32)
+            seg_audio[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)
         start_idx = max(0, int(round(item['alignedStart'] * TARGET_SAMPLE_RATE)))
         end_idx = start_idx + len(seg_audio)
         if end_idx > len(mix):

@@ -150,6 +150,13 @@ def build_tts_prompt(segment: dict, performance: dict | None, age_group: str = '
     return ' '.join(style_parts)
 
 
+def _normalize_uzbek_text(text: str) -> str:
+    """Normalize ASCII o'/g' to Uzbek o‘/g‘ so TTS detects Uzbek orthography reliably."""
+    text = re.sub(r"\b([OoGg])['’`ʼ]", r"\1‘", text)
+    text = re.sub(r"([OoGg])['’`ʼ]", r"\1‘", text)
+    return text
+
+
 def build_tts_payload(
     segment: dict,
     performance: dict | None,
@@ -158,7 +165,7 @@ def build_tts_payload(
     age_group: str = 'unknown',
 ) -> tuple[dict, str]:
     """Build model-appropriate TTS request payload (3.x pure text vs 2.5 prompt) and cache key seed."""
-    text = segment['text'].strip()
+    text = _normalize_uzbek_text(segment['text'].strip())
     if '3.' in model:
         events = (performance or {}).get('events') or []
         seg_start = float(segment.get('start', 0.0))
