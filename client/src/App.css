@@ -103,6 +103,11 @@ a:focus-visible,button:focus-visible{outline:3px solid #48a88d;outline-offset:3p
 .bar-admin:hover{background:#f2f8f5;border-color:#83b8a8;color:#08675f}
 .bar-admin.active{background:#08675f;border-color:#08675f;color:#fff}
 .bar-admin svg{width:16px;height:16px}
+.mode-menu{position:relative}
+.mode-dropdown{position:absolute;right:0;top:calc(100% + 6px);min-width:140px;background:#fff;border:1px solid #dce7e2;border-radius:12px;padding:5px;box-shadow:0 12px 28px #173c2d20;display:grid;gap:2px;z-index:50}
+.mode-dropdown button{width:100%;margin:0;padding:9px 12px;border:0;border-radius:8px;background:transparent;color:#213c45;font-size:13px;font-weight:500;text-align:left}
+.mode-dropdown button:hover{background:#f0f7f4}
+.mode-dropdown button.selected{background:#e7f4ed;color:#08675f;font-weight:600}
 .admin-card{max-width:860px}
 .refresh-btn{width:auto;padding:8px 14px}
 .admin-list{display:grid;gap:12px;margin-top:20px}

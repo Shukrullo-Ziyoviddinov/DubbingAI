@@ -4,16 +4,22 @@ const items = [
   {id:'speech', label:'Matndan ovoz', description:'Matnni ovozlashtirish', icon:'M7 4h10v10H7z M4 11v3a8 8 0 0 0 16 0v-3 M12 22v-4'}
 ]
 
-export default function Sidebar({active, onChange}) {
+const adminItems = [
+  {id:'admin:requests', label:'Ruxsatlar', description:'Foydalanuvchilar ruxsati', icon:'M12 3l7 4v5c0 5-3.5 8.5-7 9.5-3.5-1-7-4.5-7-9.5V7l7-4z'},
+  {id:'admin:voices', label:'Navoiy ovozlari', description:'Ovoz qo‘shish va boshqarish', icon:'M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z M19 10v2a7 7 0 0 1-14 0v-2 M12 19v3'}
+]
+
+export default function Sidebar({active, onChange, isAdmin}) {
+  const visibleItems = isAdmin ? [...items, ...adminItems] : items
   return <aside className="sidebar">
     <a href="#dubbing" className="brand" onClick={()=>onChange('dubbing')}>
       <span className="logo" aria-hidden="true">{[9,18,26,15,7].map(h=><i key={h} style={{height:h}}/>)}</span>
       <span>AI Dubbing</span>
     </a>
     <div className="nav-caption">ISH QUROLLARI</div>
-    <nav aria-label="Asosiy menyu">{items.map(item=><a key={item.id} href={'#'+item.id}
+    <nav aria-label="Asosiy menyu">{visibleItems.map(item=><a key={item.id} href={'#'+item.id}
       className={'nav-item '+(active===item.id?'selected':'')} aria-current={active===item.id?'page':undefined}
-      onClick={()=>onChange(item.id)}>
+      onClick={e=>{e.preventDefault();onChange(item.id)}}>
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={item.icon}/></svg>
       <span><b>{item.label}</b><span className="nav-description">{item.description}</span></span>
     </a>)}</nav>

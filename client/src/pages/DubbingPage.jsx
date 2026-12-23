@@ -14,6 +14,13 @@ import { api, getDeviceId } from '../services/api'
 
 export default function DubbingPage() {
   const [page, setPage] = useState(()=>['subtitles','speech','admin'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'dubbing')
+  const [adminTab, setAdminTab] = useState('requests')
+  const [adminPassword, setAdminPassword] = useState(()=>sessionStorage.getItem('dubbingAdminPwd') || '')
+  const adminAuthed = !!adminPassword
+  function handleAdminAuth(pwd) {
+    sessionStorage.setItem('dubbingAdminPwd', pwd)
+    setAdminPassword(pwd)
+  }
   const [access, setAccess] = useState(null)
   async function refreshAccess() {
     const res = await api('access/status?deviceId=' + encodeURIComponent(getDeviceId())).catch(() => null)
@@ -69,22 +76,36 @@ export default function DubbingPage() {
   const canStart = done && (['uploaded','failed','cancelled'].includes(job.status) ||
     (job.status === 'ready' && (!job.export || track !== job.selectedTrack))) && job.video?.audioTracks > 0
   return <>
-    <Sidebar active={page} onChange={setPage}/>
+    <Sidebar
+      active={page === 'admin' ? `admin:${adminTab}` : page}
+      isAdmin={adminAuthed}
+      onChange={id=>{
+        if (id.startsWith('admin:')) {
+          setAdminTab(id.split(':')[1])
+          setPage('admin')
+          location.hash = 'admin'
+        } else {
+          setPage(id)
+          location.hash = id
+        }
+      }}
+    />
     <div className="workspace">
     <Header
       health={health}
       access={access}
       page={page}
-      onAdminClick={()=>{const next = page === 'admin' ? 'dubbing' : 'admin'; setPage(next); location.hash = next}}
+      onSelectMode={next=>{setPage(next); location.hash = next}}
     />
-    {page === 'admin' && <main><AdminPanel/></main>}
-    {['subtitles','speech'].includes(page) && <main>
-      <section className="coming-soon"><span className="feature-tag">Tez kunda</span>
-        <h2>Bu vosita tayyorlanmoqda</h2><p>Funksiya mavjud bo‘lganda shu sahifadan foydalanasiz.</p>
-        <button onClick={()=>{setPage('dubbing');location.hash='dubbing'}}>Dublyajga qaytish</button>
-      </section></main>}
-    <main hidden={page !== 'dubbing'}>
-      {access?.enabled && access.status !== 'approved' ? <AccessGate access={access} onRefresh={refreshAccess}/> : <div className="grid">
+    {page === 'admin' && <main><AdminPanel tab={adminTab} authed={adminAuthed} password={adminPassword} onAuth={handleAdminAuth}/></main>}
+    {page !== 'admin' && access?.enabled && access.status !== 'approved' ? <main><AccessGate access={access} onRefresh={refreshAccess}/></main> : <>
+      {['subtitles','speech'].includes(page) && <main>
+        <section className="coming-soon"><span className="feature-tag">Tez kunda</span>
+          <h2>Bu vosita tayyorlanmoqda</h2><p>Funksiya mavjud bo‘lganda shu sahifadan foydalanasiz.</p>
+          <button onClick={()=>{setPage('dubbing');location.hash='dubbing'}}>Dublyajga qaytish</button>
+        </section></main>}
+      <main hidden={page !== 'dubbing'}>
+        <div className="grid">
         <section>
           <VideoUpload limit={health?.maxUploadSizeMB ?? 10000} file={file || (done ? {name:job.originalFileName,size:job.video.sizeBytes} : null)} setFile={setFile} locked={busy || sending || active || done}/>
           <LanguageSelector value={job?.sourceLanguage ?? source} onChange={setSource} locked={!!job || busy}/>
@@ -161,8 +182,9 @@ export default function DubbingPage() {
           <CostSummary job={job}/>
           <div className="test"><DownloadResult job={job} busy={busy} onConfirm={()=>action('download/confirm')}/></div>
         </aside>
-      </div>}
+      </div>
     </main>
+    </>}
     </div>
   </>
 }

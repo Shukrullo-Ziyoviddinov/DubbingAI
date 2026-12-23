@@ -1,9 +1,8 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { API_BASE, api } from '../services/api'
 
-export default function AdminPanel() {
-  const [password, setPassword] = useState('')
-  const [authed, setAuthed] = useState(false)
+export default function AdminPanel({tab = 'requests', authed = false, password = '', onAuth}) {
+  const [inputPwd, setInputPwd] = useState(password)
   const [items, setItems] = useState([])
   const [voices, setVoices] = useState([])
   const [vName, setVName] = useState('')
@@ -21,6 +20,20 @@ export default function AdminPanel() {
     setItems(reqRes.requests || [])
     setVoices(voiceRes.voices || [])
   }
+
+  useEffect(() => {
+    if (!authed || !password) return
+    let active = true
+    Promise.all([
+      api('admin/requests', 'GET', undefined, 15000, {'X-Admin-Password': password}),
+      api('admin/navoiy/voices', 'GET', undefined, 15000, {'X-Admin-Password': password}).catch(()=>({voices:[]})),
+    ]).then(([reqRes, voiceRes]) => {
+      if (!active) return
+      setItems(reqRes.requests || [])
+      setVoices(voiceRes.voices || [])
+    }).catch(() => {})
+    return () => { active = false }
+  }, [authed, password])
 
   async function uploadVoice(e) {
     e.preventDefault()
@@ -64,9 +77,9 @@ export default function AdminPanel() {
     e.preventDefault()
     setBusy(true); setError('')
     try {
-      await api('admin/login', 'POST', {password})
-      await loadRequests(password)
-      setAuthed(true)
+      await api('admin/login', 'POST', {password: inputPwd})
+      await loadRequests(inputPwd)
+      onAuth?.(inputPwd)
     } catch (err) {
       setError(err.message)
     } finally {
@@ -93,15 +106,59 @@ export default function AdminPanel() {
       <p>Foydalanuvchi so‘rovlarini tasdiqlash uchun admin parolini kiriting.</p>
       <form className="gate-form" onSubmit={login}>
         <label>Admin paroli
-          <input type="password" required value={password} onChange={e=>setPassword(e.target.value)} placeholder="Parolni kiriting"/>
+          <input type="password" required value={inputPwd} onChange={e=>setInputPwd(e.target.value)} placeholder="Parolni kiriting"/>
         </label>
-        <button type="submit" disabled={busy || !password}>{busy ? 'Tekshirilmoqda…' : 'Kirish'}</button>
+        <button type="submit" disabled={busy || !inputPwd}>{busy ? 'Tekshirilmoqda…' : 'Kirish'}</button>
       </form>
       {error && <p className="alert-error" role="alert">{error}</p>}
     </section>
   }
 
   const labels = {pending: 'Kutilmoqda', approved: 'Tasdiqlangan', revoked: 'Bloklangan'}
+  if (tab === 'voices') {
+    return <section className="coming-soon admin-card">
+      <div className="row">
+        <h2>Navoiy TTS maxsus ovozlari</h2>
+        <button className="refresh-btn" disabled={busy} onClick={()=>loadRequests(password)}>Yangilash</button>
+      </div>
+      {error && <p className="alert-error" role="alert">{error}</p>}
+      <p>3–10 soniyalik toza diktor ovozini yuklang. Navoiy TTS dublajida tanlash mumkin bo‘ladi.</p>
+      <form className="gate-form" onSubmit={uploadVoice}>
+        <label>Ovoz nomi
+          <input type="text" required value={vName} onChange={e=>setVName(e.target.value)} placeholder="Masalan: Sardor diktor"/>
+        </label>
+        <label>Jinsi
+          <select value={vGender} onChange={e=>setVGender(e.target.value)}>
+            <option value="male">Erkak</option>
+            <option value="female">Ayol</option>
+          </select>
+        </label>
+        <label>Yoshi
+          <select value={vAge} onChange={e=>setVAge(e.target.value)}>
+            <option value="young">Yosh</option>
+            <option value="adult">Katta</option>
+            <option value="child">Bola</option>
+          </select>
+        </label>
+        <label>Audio namuna (WAV, MP3, M4A)
+          <input type="file" accept="audio/*" required onChange={e=>setVFile(e.target.files?.[0] || null)}/>
+        </label>
+        <button type="submit" disabled={busy || !vFile || !vName.trim()}>{busy ? 'Yuklanmoqda…' : 'Ovozni saqlash'}</button>
+      </form>
+      <div className="admin-list" style={{marginTop:14}}>
+        {voices.map(v=><div className="admin-row" key={v.id}>
+          <div>
+            <b>{v.label}</b> · <span>{v.gender === 'female' ? 'Ayol' : 'Erkak'} · {v.durationSeconds}s</span>
+            {v.audioUrl && <div style={{marginTop:6}}><audio controls src={API_BASE + v.audioUrl} style={{height:32}}/></div>}
+          </div>
+          <div className="admin-actions">
+            <button className="remove" disabled={busy} onClick={()=>deleteVoice(v.id)}>O‘chirish</button>
+          </div>
+        </div>)}
+      </div>
+    </section>
+  }
+
   return <section className="coming-soon admin-card">
     <div className="row">
       <h2>Foydalanuvchilar ruxsati</h2>
@@ -119,44 +176,6 @@ export default function AdminPanel() {
           <span className={`badge badge-${item.status}`}>{labels[item.status] ?? item.status}</span>
           {item.status !== 'approved' && <button disabled={busy} onClick={()=>act(item.deviceId, 'approve')}>Tasdiqlash</button>}
           {item.status !== 'revoked' && <button className="remove" disabled={busy} onClick={()=>act(item.deviceId, 'revoke')}>Bloklash</button>}
-        </div>
-      </div>)}
-    </div>
-
-    <div className="row" style={{marginTop:24}}>
-      <h2>Navoiy TTS maxsus ovozlari</h2>
-    </div>
-    <p>3–10 soniyalik toza diktor ovozini yuklang. Navoiy TTS dublajida tanlash mumkin bo‘ladi.</p>
-    <form className="gate-form" onSubmit={uploadVoice}>
-      <label>Ovoz nomi
-        <input type="text" required value={vName} onChange={e=>setVName(e.target.value)} placeholder="Masalan: Sardor diktor"/>
-      </label>
-      <label>Jinsi
-        <select value={vGender} onChange={e=>setVGender(e.target.value)}>
-          <option value="male">Erkak</option>
-          <option value="female">Ayol</option>
-        </select>
-      </label>
-      <label>Yoshi
-        <select value={vAge} onChange={e=>setVAge(e.target.value)}>
-          <option value="young">Yosh</option>
-          <option value="adult">Katta</option>
-          <option value="child">Bola</option>
-        </select>
-      </label>
-      <label>Audio namuna (WAV, MP3, M4A)
-        <input type="file" accept="audio/*" required onChange={e=>setVFile(e.target.files?.[0] || null)}/>
-      </label>
-      <button type="submit" disabled={busy || !vFile || !vName.trim()}>{busy ? 'Yuklanmoqda…' : 'Ovozni saqlash'}</button>
-    </form>
-    <div className="admin-list" style={{marginTop:14}}>
-      {voices.map(v=><div className="admin-row" key={v.id}>
-        <div>
-          <b>{v.label}</b> · <span>{v.gender === 'female' ? 'Ayol' : 'Erkak'} · {v.durationSeconds}s</span>
-          {v.audioUrl && <div style={{marginTop:6}}><audio controls src={API_BASE + v.audioUrl} style={{height:32}}/></div>}
-        </div>
-        <div className="admin-actions">
-          <button className="remove" disabled={busy} onClick={()=>deleteVoice(v.id)}>O‘chirish</button>
         </div>
       </div>)}
     </div>
