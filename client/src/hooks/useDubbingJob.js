@@ -75,7 +75,10 @@ export default function useDubbingJob() {
       setJob(current)
       controller.current = new AbortController()
       setSending(true)
-      setJob(await uploadVideo(current.jobId, file, controller.current.signal, setPercent))
+      const uploaded = await uploadVideo(current.jobId, file, controller.current.signal, setPercent)
+      setJob(uploaded)
+      setSending(false)
+      setJob(await api('jobs/' + uploaded.jobId + '/start', 'POST'))
     } catch (e) {
       setError(e.message)
       setPercent(0)

@@ -1,6 +1,5 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 import Header from '../components/Header'
-import VoiceManager from '../components/VoiceManager'
 import Dropdown from '../components/Dropdown'
 import Sidebar from '../components/Sidebar'
 import VideoUpload from '../components/VideoUpload'
@@ -16,10 +15,10 @@ import { api, getDeviceId } from '../services/api'
 export default function DubbingPage() {
   const [page, setPage] = useState(()=>['subtitles','speech','admin'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'dubbing')
   const [access, setAccess] = useState(null)
-  const refreshAccess = useCallback(async () => {
+  async function refreshAccess() {
     const res = await api('access/status?deviceId=' + encodeURIComponent(getDeviceId())).catch(() => null)
     if (res) setAccess(res)
-  }, [])
+  }
   useEffect(() => {
     let active = true
     api('access/status?deviceId=' + encodeURIComponent(getDeviceId())).then(res => {
@@ -53,7 +52,7 @@ export default function DubbingPage() {
     <main hidden={page !== 'dubbing'}>
       {access?.enabled && access.status !== 'approved' ? <AccessGate access={access} onRefresh={refreshAccess}/> : <div className="grid">
         <section>
-          <VideoUpload limit={health?.maxUploadSizeMB ?? 10000} file={done ? {name:job.originalFileName,size:job.video.sizeBytes} : file} setFile={setFile} locked={busy || done}/>
+          <VideoUpload limit={health?.maxUploadSizeMB ?? 10000} file={file || (done ? {name:job.originalFileName,size:job.video.sizeBytes} : null)} setFile={setFile} locked={busy || sending || active || done}/>
           <LanguageSelector value={job?.sourceLanguage ?? source} onChange={setSource} locked={!!job || busy}/>
           {done && current && <div className="track">
             <Dropdown label="Original audio trek" disabled={busy || active} value={track}
@@ -63,28 +62,27 @@ export default function DubbingPage() {
               {current.bitrate ? ' · '+Math.round(current.bitrate/1000)+' kb/s' : ''}</p>
           </div>}
           {sending ? <button onClick={cancel}>Yuklashni bekor qilish</button> :
-            !done && <button disabled={!ready || !file || busy}
+            active ? <button disabled={busy || job.cancelRequested} onClick={()=>action('cancel')}>
+              {job.cancelRequested ? 'To‘xtatilmoqda…' : 'Dublajni bekor qilish'}
+            </button> :
+            !done ? <button disabled={!ready || !file || busy}
               onClick={()=>send({sourceLanguage:source,targetLanguage:'uz'}, file)}>
-              {busy?'Kuting…':job?'Qayta yuklash':'Videoni yuklash'}
+              {busy ? 'Kuting…' : 'Dublaj qilish'}
+            </button> :
+            canStart && <button disabled={busy || !ready} onClick={()=>action(track == null ? 'start' : 'start?track='+track)}>
+              {job.status === 'failed' || job.status === 'cancelled' ? 'Qayta urinish' : 'Dublaj qilish'}
             </button>}
-          {job && !busy && !active && <button className="remove" onClick={remove}>Vazifa va fayllarni o‘chirish</button>}
+          {done && job.status === 'failed' && job.translation && <button className="remove" disabled={busy || !ready} onClick={()=>action('tts/retry')}>
+            Faqat TTS va keyingilarini qayta urinish
+          </button>}
+          {job && !busy && !active && <button className="remove" onClick={()=>{setFile(null);remove()}}>Vazifa va fayllarni o‘chirish</button>}
           {(error || job?.error) && <p className="alert-error" role="alert">{error || job.error}</p>}
           {!ready && <p>{health ? 'Video yuklash uchun MongoDB ulanishini sozlang.' : 'Serverga ulanish kutilmoqda.'}</p>}
         </section>
         <aside>
-          <h2>{done ? 'Video tayyorlash' : 'Video yuklash'}</h2>
+          <h2>{sending || active ? 'Jarayon holati' : job?.export ? 'Tayyor natija' : 'Video yuklash'}</h2>
           <DubbingProgress job={job} sending={sending} percent={percent}/>
           <CostSummary job={job}/>
-          {Object.keys(job?.voiceAssignments ?? {}).length>0 && <VoiceManager key={job.jobId} job={job}/>}
-          {active && <button disabled={busy || job.cancelRequested} onClick={()=>action('cancel')}>
-            {job.cancelRequested ? 'To‘xtatilmoqda…' : 'Vazifani bekor qilish'}
-          </button>}
-          {canStart && <button disabled={busy || !ready} onClick={()=>action(track == null ? 'start' : 'start?track='+track)}>
-            {job.status === 'uploaded' ? 'Dublyajni boshlash' : job.status === 'ready' ? 'Qayta ishlash' : 'Qayta urinish'}
-          </button>}
-          {done && job.status === 'failed' && job.translation && <button className="remove" disabled={busy || !ready} onClick={()=>action('tts/retry')}>
-            Faqat TTS va keyingilarini qayta urinish
-          </button>}
           <div className="test"><DownloadResult job={job} busy={busy} onConfirm={()=>action('download/confirm')}/></div>
         </aside>
       </div>}
