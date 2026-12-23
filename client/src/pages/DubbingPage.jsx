@@ -31,6 +31,33 @@ export default function DubbingPage() {
   const [ttsProvider, setTtsProvider] = useState('gemini')
   const [navoiyVoices, setNavoiyVoices] = useState({male: 'navoiy_male_young', female: 'navoiy_clone'})
   const [selection, setSelection] = useState(null)
+  const [voiceCatalog, setVoiceCatalog] = useState([])
+  const [voiceBusy, setVoiceBusy] = useState(false)
+  const [voiceChanged, setVoiceChanged] = useState(false)
+  const activeProvider = job?.ttsProvider ?? ttsProvider
+  useEffect(() => {
+    let mounted = true
+    api('voices?provider=' + encodeURIComponent(activeProvider)).then(res => {
+      if (mounted && res?.voices) setVoiceCatalog(res.voices)
+    }).catch(() => {})
+    return () => { mounted = false }
+  }, [activeProvider])
+
+  async function changeSpeakerVoice(speakerId, voice) {
+    if (!job || voiceBusy) return
+    setVoiceBusy(true)
+    try {
+      await api('jobs/' + job.jobId + '/voices/' + encodeURIComponent(speakerId), 'PATCH', {
+        voice,
+        revision: job.voiceRevision ?? 0,
+      })
+      setVoiceChanged(true)
+    } catch {
+      // Errors are surfaced on retry or next status poll
+    } finally {
+      setVoiceBusy(false)
+    }
+  }
   const tracks = job?.video?.tracks ?? []
   const track = (selection?.id === job?.jobId ? selection?.index : null) ??
     job?.selectedTrack ?? tracks.find(t=>t.default)?.index ?? tracks[0]?.index
@@ -107,8 +134,22 @@ export default function DubbingPage() {
             canStart && <button disabled={busy || !ready} onClick={()=>action(track == null ? 'start' : 'start?track='+track)}>
               {job.status === 'failed' || job.status === 'cancelled' ? 'Qayta urinish' : 'Dublaj qilish'}
             </button>}
-          {done && job.status === 'failed' && job.translation && <button className="remove" disabled={busy || !ready} onClick={()=>action('tts/retry')}>
-            Faqat TTS va keyingilarini qayta urinish
+          {done && job.voiceAssignments && Object.keys(job.voiceAssignments).length > 0 && voiceCatalog.length > 0 && (
+            <div className="track">
+              {Object.entries(job.voiceAssignments).map(([spId, info]) => (
+                <Dropdown
+                  key={spId}
+                  label={`${spId} (${info.gender === 'female' ? 'Ayol' : info.gender === 'male' ? 'Erkak' : 'Noma’lum'})`}
+                  disabled={busy || active || voiceBusy}
+                  value={info.voice}
+                  onChange={v => changeSpeakerVoice(spId, v)}
+                  options={voiceCatalog.map(v => ({value: v.name, label: `${v.name === 'navoiy_clone' ? v.style : v.name + ' · ' + v.style}`}))}
+                />
+              ))}
+            </div>
+          )}
+          {done && (job.status === 'failed' || voiceChanged) && job.translation && <button className="remove" disabled={busy || !ready || voiceBusy} onClick={()=>{setVoiceChanged(false);action('tts/retry')}}>
+            Qayta ovozlashtirish (TTS)
           </button>}
           {job && !busy && !active && <button className="remove" onClick={()=>{setFile(null);remove()}}>Vazifa va fayllarni o‘chirish</button>}
           {(error || job?.error) && <p className="alert-error" role="alert">{error || job.error}</p>}
