@@ -5,6 +5,7 @@ export default function AdminPanel({tab = 'requests', authed = false, password =
   const [inputPwd, setInputPwd] = useState(password)
   const [items, setItems] = useState([])
   const [voices, setVoices] = useState([])
+  const [studioVoices, setStudioVoices] = useState([])
   const [vName, setVName] = useState('')
   const [vGender, setVGender] = useState('male')
   const [vAge, setVAge] = useState('young')
@@ -19,6 +20,7 @@ export default function AdminPanel({tab = 'requests', authed = false, password =
     ])
     setItems(reqRes.requests || [])
     setVoices(voiceRes.voices || [])
+    setStudioVoices(voiceRes.studioVoices || [])
   }
 
   useEffect(() => {
@@ -26,11 +28,12 @@ export default function AdminPanel({tab = 'requests', authed = false, password =
     let active = true
     Promise.all([
       api('admin/requests', 'GET', undefined, 15000, {'X-Admin-Password': password}),
-      api('admin/navoiy/voices', 'GET', undefined, 15000, {'X-Admin-Password': password}).catch(()=>({voices:[]})),
+      api('admin/navoiy/voices', 'GET', undefined, 15000, {'X-Admin-Password': password}).catch(()=>({voices:[], studioVoices:[]})),
     ]).then(([reqRes, voiceRes]) => {
       if (!active) return
       setItems(reqRes.requests || [])
       setVoices(voiceRes.voices || [])
+      setStudioVoices(voiceRes.studioVoices || [])
     }).catch(() => {})
     return () => { active = false }
   }, [authed, password])
@@ -65,6 +68,22 @@ export default function AdminPanel({tab = 'requests', authed = false, password =
     setBusy(true); setError('')
     try {
       await api(`admin/navoiy/voices/${id}`, 'DELETE', undefined, 15000, {'X-Admin-Password': password})
+      await loadRequests(password)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function toggleVoice(id) {
+    const allItems = [...studioVoices, ...voices]
+    const nextIds = allItems
+      .filter(v => (v.id === id ? !v.enabled : v.enabled))
+      .map(v => v.id)
+    setBusy(true); setError('')
+    try {
+      await api('admin/navoiy/voices/enabled', 'PUT', {voiceIds: nextIds}, 15000, {'X-Admin-Password': password})
       await loadRequests(password)
     } catch (err) {
       setError(err.message)
@@ -115,14 +134,36 @@ export default function AdminPanel({tab = 'requests', authed = false, password =
   }
 
   const labels = {pending: 'Kutilmoqda', approved: 'Tasdiqlangan', revoked: 'Bloklangan'}
+  const ageLabel = {child: 'Bola', young: 'Yosh', adult: 'Katta', senior: 'Keksa'}
+  const genderLabel = {male: 'Erkak', female: 'Ayol', unknown: 'Umumiy'}
   if (tab === 'voices') {
+    const activeCount = [...studioVoices, ...voices].filter(v => v.enabled).length
     return <section className="coming-soon admin-card">
       <div className="row">
-        <h2>Navoiy TTS maxsus ovozlari</h2>
+        <h2>Navoiy TTS ovozlari</h2>
         <button className="refresh-btn" disabled={busy} onClick={()=>loadRequests(password)}>Yangilash</button>
       </div>
       {error && <p className="alert-error" role="alert">{error}</p>}
-      <p>3–10 soniyalik toza diktor ovozini yuklang. Navoiy TTS dublajida tanlash mumkin bo‘ladi.</p>
+      <p>Dublyajda ishlatiladigan ovozlarni belgilang (bir nechta erkak, ayol va bola ovozlarini tanlasangiz, Gemini qahramon jinsi va yoshiga qarab mosini qo‘yadi). Faol ovozlar: <b>{activeCount}</b> ta.</p>
+
+      <h3 style={{marginTop:16, marginBottom:8}}>Navoiy TTS studiya ovozlari</h3>
+      <div className="admin-list" style={{marginTop:8}}>
+        {studioVoices.map(v=><div className="admin-row" key={v.id}>
+          <div>
+            <label style={{display:'flex', alignItems:'center', gap:8, cursor:'pointer', margin:0}}>
+              <input type="checkbox" checked={!!v.enabled} disabled={busy} onChange={()=>toggleVoice(v.id)} style={{width:'auto', margin:0}}/>
+              <b>{v.label}</b>
+            </label>
+            <div style={{fontSize:13, opacity:0.8, marginTop:2}}>{genderLabel[v.gender] || 'Umumiy'} · {ageLabel[v.ageGroup] || v.ageGroup}</div>
+            {v.audioUrl && <div style={{marginTop:6}}><audio controls src={API_BASE + v.audioUrl} style={{height:32}}/></div>}
+          </div>
+          <div className="admin-actions">
+            <span className={`badge ${v.enabled ? 'badge-approved' : 'badge-pending'}`}>{v.enabled ? 'Faol' : 'O‘chirilgan'}</span>
+          </div>
+        </div>)}
+      </div>
+
+      <h3 style={{marginTop:22, marginBottom:8}}>Yuklangan maxsus ovozlar</h3>
       <form className="gate-form" onSubmit={uploadVoice}>
         <label>Ovoz nomi
           <input type="text" required value={vName} onChange={e=>setVName(e.target.value)} placeholder="Masalan: Sardor diktor"/>
@@ -148,10 +189,15 @@ export default function AdminPanel({tab = 'requests', authed = false, password =
       <div className="admin-list" style={{marginTop:14}}>
         {voices.map(v=><div className="admin-row" key={v.id}>
           <div>
-            <b>{v.label}</b> · <span>{v.gender === 'female' ? 'Ayol' : 'Erkak'} · {v.durationSeconds}s</span>
+            <label style={{display:'flex', alignItems:'center', gap:8, cursor:'pointer', margin:0}}>
+              <input type="checkbox" checked={!!v.enabled} disabled={busy} onChange={()=>toggleVoice(v.id)} style={{width:'auto', margin:0}}/>
+              <b>{v.label}</b>
+            </label>
+            <div style={{fontSize:13, opacity:0.8, marginTop:2}}>{genderLabel[v.gender] || 'Umumiy'} · {ageLabel[v.ageGroup] || v.ageGroup} · {v.durationSeconds}s</div>
             {v.audioUrl && <div style={{marginTop:6}}><audio controls src={API_BASE + v.audioUrl} style={{height:32}}/></div>}
           </div>
           <div className="admin-actions">
+            <span className={`badge ${v.enabled ? 'badge-approved' : 'badge-pending'}`}>{v.enabled ? 'Faol' : 'O‘chirilgan'}</span>
             <button className="remove" disabled={busy} onClick={()=>deleteVoice(v.id)}>O‘chirish</button>
           </div>
         </div>)}

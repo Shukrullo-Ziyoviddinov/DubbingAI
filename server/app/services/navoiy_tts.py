@@ -317,8 +317,53 @@ def _write_custom_manifest(items: list[dict]) -> None:
     tmp.replace(manifest)
 
 
+def _voice_settings_path() -> Path:
+    return _custom_voices_dir() / 'voice_settings.json'
+
+
+def get_enabled_navoiy_voices(known_ids: set[str] | None = None) -> list[str]:
+    """Return enabled Navoiy voice IDs; defaults to all studio + custom voices (excluding navoiy_clone)."""
+    path = _voice_settings_path()
+    if known_ids is None:
+        known_ids = set(NAVOIY_VOICE_PROFILES.keys()) | {
+            it['id'] for it in list_custom_navoiy_voices() if it.get('id')
+        }
+    if not path.is_file():
+        return [vid for vid in known_ids if vid != 'navoiy_clone']
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        raw = data.get('enabled') if isinstance(data, dict) else None
+        if not isinstance(raw, list):
+            return [vid for vid in known_ids if vid != 'navoiy_clone']
+        return [str(v) for v in raw if str(v) in known_ids]
+    except Exception:
+        return [vid for vid in known_ids if vid != 'navoiy_clone']
+
+
+def set_enabled_navoiy_voices(voice_ids: list[str]) -> list[str]:
+    """Persist enabled Navoiy voice IDs to voice_settings.json."""
+    known = set(NAVOIY_VOICE_PROFILES.keys()) | {
+        it['id'] for it in list_custom_navoiy_voices() if it.get('id')
+    }
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for vid in voice_ids:
+        s = str(vid).strip()
+        if s in known and s not in seen:
+            cleaned.append(s)
+            seen.add(s)
+    path = _voice_settings_path()
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(
+        json.dumps({'enabled': cleaned, 'updatedAt': datetime.now(UTC).isoformat()}, ensure_ascii=False, indent=2),
+        encoding='utf-8',
+    )
+    tmp.replace(path)
+    return cleaned
+
+
 def all_navoiy_voices() -> dict[str, dict]:
-    merged = dict(NAVOIY_VOICE_PROFILES)
+    merged = {k: dict(v) for k, v in NAVOIY_VOICE_PROFILES.items()}
     for item in list_custom_navoiy_voices():
         vid = item.get('id')
         if not vid:
@@ -333,6 +378,10 @@ def all_navoiy_voices() -> dict[str, dict]:
             'isCustom': True,
             'durationSeconds': item.get('durationSeconds', 0.0),
         }
+    enabled_set = set(get_enabled_navoiy_voices(set(merged.keys())))
+    for vid, info in merged.items():
+        info['enabled'] = vid in enabled_set
+        info['hasAudio'] = bool(info.get('customFile') or info.get('demo'))
     return merged
 
 
@@ -344,6 +393,20 @@ def custom_voice_audio_path(voice_id: str) -> Path | None:
             p = (_custom_voices_dir() / item['file']).resolve()
             if p.is_file() and p.is_relative_to(_custom_voices_dir()):
                 return p
+    return None
+
+
+def navoiy_voice_audio_path(voice_id: str) -> Path | None:
+    """Resolve playable WAV path for either a custom uploaded voice or built-in studio demo voice."""
+    custom = custom_voice_audio_path(voice_id)
+    if custom:
+        return custom
+    profile = NAVOIY_VOICE_PROFILES.get(voice_id or '')
+    if profile and profile.get('demo'):
+        demo_dir = (ROOT / settings.navoiy_model_dir / 'demo').resolve()
+        p = (demo_dir / profile['demo']).resolve()
+        if p.is_file() and p.is_relative_to(demo_dir):
+            return p
     return None
 
 
@@ -420,6 +483,10 @@ def save_custom_navoiy_voice(
     items = list_custom_navoiy_voices()
     items.append(entry)
     _write_custom_manifest(items)
+    if _voice_settings_path().is_file():
+        enabled = get_enabled_navoiy_voices()
+        if voice_id not in enabled:
+            set_enabled_navoiy_voices([*enabled, voice_id])
     return entry
 
 
@@ -434,6 +501,9 @@ def delete_custom_navoiy_voice(voice_id: str) -> bool:
             if p.is_relative_to(_custom_voices_dir()):
                 p.unlink(missing_ok=True)
     _write_custom_manifest(kept)
+    if _voice_settings_path().is_file():
+        enabled = [v for v in get_enabled_navoiy_voices() if v != voice_id]
+        set_enabled_navoiy_voices(enabled)
     return True
 
 

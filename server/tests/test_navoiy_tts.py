@@ -233,3 +233,38 @@ def test_navoiy_inline_emotion_spans_and_special_tokens(tmp_path, monkeypatch):
     assert 'happy' in calls[0][1].lower()
     assert 'whisper' in calls[1][1].lower()
     assert len(wav) > 44
+
+
+def test_enabled_navoiy_voice_pool_multi_speaker_casting(tmp_path, monkeypatch):
+    model_dir = tmp_path / 'navoiy_pool_test'
+    (model_dir / 'demo').mkdir(parents=True)
+    (model_dir / 'demo' / 'male_announcer.wav').write_bytes(_make_wav_bytes(2.0, sr=16000))
+    monkeypatch.setattr(navoiy_tts.settings, 'navoiy_model_dir', model_dir)
+
+    assert navoiy_tts.navoiy_voice_audio_path('navoiy_male_young').name == 'male_announcer.wav'
+
+    custom_m = navoiy_tts.save_custom_navoiy_voice('Katta Erkak', 'male', 'adult', _make_wav_bytes(2.2, sr=16000))
+    custom_f = navoiy_tts.save_custom_navoiy_voice('Yosh Qiz', 'female', 'young', _make_wav_bytes(2.2, sr=16000))
+
+    saved = navoiy_tts.set_enabled_navoiy_voices([
+        'navoiy_male_young',
+        custom_m['id'],
+        custom_f['id'],
+        'navoiy_female_mature',
+        'navoiy_child',
+    ])
+    assert set(saved) == {'navoiy_male_young', custom_m['id'], custom_f['id'], 'navoiy_female_mature', 'navoiy_child'}
+
+    speakers = [
+        {'id': 'SPK_M1', 'gender': 'male', 'ageGroup': 'young'},
+        {'id': 'SPK_M2', 'gender': 'male', 'ageGroup': 'adult'},
+        {'id': 'SPK_F1', 'gender': 'female', 'ageGroup': 'young'},
+        {'id': 'SPK_F2', 'gender': 'female', 'ageGroup': 'adult'},
+        {'id': 'SPK_C1', 'gender': 'unknown', 'ageGroup': 'child'},
+    ]
+    assigned = voice_manager.cast(speakers, {}, 'navoiy-tts', provider='navoiy', defaults={'male': 'auto', 'female': 'auto'})
+    assert assigned['SPK_M1']['voice'] == 'navoiy_male_young'
+    assert assigned['SPK_M2']['voice'] == custom_m['id']
+    assert assigned['SPK_F1']['voice'] == custom_f['id']
+    assert assigned['SPK_F2']['voice'] == 'navoiy_female_mature'
+    assert assigned['SPK_C1']['voice'] == 'navoiy_child'

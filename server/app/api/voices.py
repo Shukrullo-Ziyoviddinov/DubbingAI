@@ -9,11 +9,14 @@ from app.api.jobs import existing
 from app.core.database import collection
 from app.services.cleanup_service import SCOPE
 from app.services.navoiy_tts import (
+    NAVOIY_VOICE_PROFILES,
     all_navoiy_voices,
-    custom_voice_audio_path,
     delete_custom_navoiy_voice,
+    get_enabled_navoiy_voices,
     list_custom_navoiy_voices,
+    navoiy_voice_audio_path,
     save_custom_navoiy_voice,
+    set_enabled_navoiy_voices,
 )
 from app.services.voice_manager import VOICE_STYLES,sample
 from app.services.gemini_client import AIError
@@ -25,6 +28,10 @@ class VoiceChange(BaseModel):
     voice: str
     revision: int = Field(ge=0)
     gender: str | None = None
+
+
+class EnabledVoicesBody(BaseModel):
+    voiceIds: list[str] = Field(default_factory=list)
 
 
 @router.get('/voices')
@@ -39,9 +46,10 @@ def catalog(provider: str = 'gemini'):
                     style=info['label'],
                     gender=info['gender'],
                     ageGroup=info['ageGroup'],
+                    enabled=bool(info.get('enabled', True)),
                     isCustom=bool(info.get('isCustom')),
                     durationSeconds=info.get('durationSeconds'),
-                    audioUrl=f'/api/voices/navoiy/{name}/audio' if info.get('isCustom') else None,
+                    audioUrl=f'/api/voices/navoiy/{name}/audio' if info.get('hasAudio') else None,
                 )
                 for name, info in voices_map.items()
             ],
@@ -52,7 +60,7 @@ def catalog(provider: str = 'gemini'):
 
 @router.get('/voices/navoiy/{voice_id}/audio')
 def get_custom_navoiy_audio(voice_id: str):
-    path = custom_voice_audio_path(voice_id)
+    path = navoiy_voice_audio_path(voice_id)
     if not path:
         raise HTTPException(404, 'Ovoz fayli topilmadi')
     return FileResponse(path, media_type='audio/wav')
@@ -61,12 +69,39 @@ def get_custom_navoiy_audio(voice_id: str):
 @router.get('/admin/navoiy/voices', dependencies=[Depends(_require_admin)])
 def admin_list_navoiy_voices():
     items = list_custom_navoiy_voices()
+    enabled_set = set(get_enabled_navoiy_voices())
+    studio_voices = [
+        {
+            'id': vid,
+            'label': info['label'],
+            'gender': info['gender'],
+            'ageGroup': info['ageGroup'],
+            'enabled': vid in enabled_set,
+            'isCustom': False,
+            'audioUrl': f'/api/voices/navoiy/{vid}/audio' if info.get('demo') else None,
+        }
+        for vid, info in NAVOIY_VOICE_PROFILES.items()
+        if vid != 'navoiy_clone'
+    ]
     return dict(
         voices=[
-            {**it, 'audioUrl': f'/api/voices/navoiy/{it["id"]}/audio'}
+            {
+                **it,
+                'enabled': it['id'] in enabled_set,
+                'isCustom': True,
+                'audioUrl': f'/api/voices/navoiy/{it["id"]}/audio',
+            }
             for it in items
-        ]
+        ],
+        studioVoices=studio_voices,
+        enabled=sorted(enabled_set),
     )
+
+
+@router.put('/admin/navoiy/voices/enabled', dependencies=[Depends(_require_admin)])
+def admin_set_enabled_navoiy_voices(body: EnabledVoicesBody):
+    saved = set_enabled_navoiy_voices(body.voiceIds)
+    return dict(enabled=saved)
 
 
 @router.post('/admin/navoiy/voices', dependencies=[Depends(_require_admin)])

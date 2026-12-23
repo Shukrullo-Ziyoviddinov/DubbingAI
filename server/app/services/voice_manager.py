@@ -62,6 +62,54 @@ def _pick_voice(available: list[str], gender: str, age_group: str, description: 
     return preferred, rationale
 
 
+def _pick_navoiy_voice(
+    navoiy_all: dict[str, dict],
+    used: set[str],
+    gender: str,
+    age_group: str,
+) -> str:
+    """Pick the best distinct enabled Navoiy voice matching gender and ageGroup."""
+    pool = [
+        (vid, info)
+        for vid, info in navoiy_all.items()
+        if vid != 'navoiy_clone' and info.get('enabled', True)
+    ]
+    if not pool:
+        return 'navoiy_clone'
+
+    # Filter by gender when known; never cross-assign male <-> female if avoidable.
+    if gender in ('male', 'female'):
+        gender_pool = [(vid, info) for vid, info in pool if info.get('gender') == gender]
+        if not gender_pool:
+            if age_group == 'child':
+                child_pool = [(vid, info) for vid, info in pool if info.get('ageGroup') == 'child']
+                if child_pool:
+                    gender_pool = child_pool
+            if not gender_pool:
+                return 'navoiy_clone'
+    else:
+        gender_pool = pool
+
+    age_order = {
+        'child': ('child', 'young', 'adult', 'senior', 'unknown'),
+        'young': ('young', 'adult', 'child', 'senior', 'unknown'),
+        'adult': ('adult', 'young', 'senior', 'unknown', 'child'),
+        'senior': ('senior', 'adult', 'young', 'unknown', 'child'),
+    }.get(age_group, ('young', 'adult', 'senior', 'child', 'unknown'))
+
+    # Prefer unused voices first, then allow reuse within same gender if more characters than voices.
+    for unused_only in (True, False):
+        candidates = [(vid, info) for vid, info in gender_pool if not unused_only or vid not in used]
+        if not candidates:
+            continue
+        for target_age in age_order:
+            for vid, info in candidates:
+                if info.get('ageGroup') == target_age:
+                    return vid
+        return candidates[0][0]
+    return 'navoiy_clone'
+
+
 def cast(speakers, existing, model, provider='gemini', defaults=None):
     result=dict(existing or {})
     used={v['voice'] for v in result.values()}
@@ -80,10 +128,11 @@ def cast(speakers, existing, model, provider='gemini', defaults=None):
         age_group=speaker.get('ageGroup','unknown')
         if provider == 'navoiy':
             chosen = (defaults.get('child') if age_group == 'child' else None) or defaults.get(gender)
-            if chosen and chosen in navoiy_all:
+            if chosen and chosen != 'auto' and chosen in navoiy_all:
                 default_voice = chosen
             else:
-                default_voice = 'navoiy_male_young' if gender == 'male' and age_group != 'child' else 'navoiy_clone'
+                default_voice = _pick_navoiy_voice(navoiy_all, used, gender, age_group)
+            used.add(default_voice)
             profile = navoiy_all.get(default_voice) or {}
             pitch = float(profile.get('pitchShiftSemitones', 2.5 if age_group == 'child' else 0.0))
             if age_group == 'child' and pitch == 0.0:
@@ -91,7 +140,7 @@ def cast(speakers, existing, model, provider='gemini', defaults=None):
             result[identity]=dict(voice=default_voice,model=model or 'navoiy-tts',source='suggested',
                 gender=gender,ageGroup=age_group,
                 pitchShiftSemitones=pitch,
-                rationale='Zero-shot Navoiy TTS speaker reference + age/emotion cues',
+                rationale='Navoiy TTS active voice pool + gender/age match',
                 originalDescription=speaker.get('description',''),pronunciationReviewed=True,
                 updatedAt=datetime.now(UTC).isoformat())
             continue

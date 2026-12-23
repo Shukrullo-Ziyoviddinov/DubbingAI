@@ -36,7 +36,7 @@ export default function DubbingPage() {
   const {health, job, busy, action, error, send, remove, sending, percent, cancel} = useDubbingJob()
   const [source, setSource] = useState('auto')
   const [ttsProvider, setTtsProvider] = useState('gemini')
-  const [navoiyVoices, setNavoiyVoices] = useState({male: 'navoiy_male_young', female: 'navoiy_clone'})
+  const [navoiyVoices, setNavoiyVoices] = useState({male: 'auto', female: 'auto'})
   const [selection, setSelection] = useState(null)
   const [voiceCatalog, setVoiceCatalog] = useState([])
   const [voiceBusy, setVoiceBusy] = useState(false)
@@ -126,14 +126,20 @@ export default function DubbingPage() {
                 disabled={busy}
                 value={navoiyVoices.male}
                 onChange={v => setNavoiyVoices(prev => ({...prev, male: v}))}
-                options={voiceCatalog.filter(v => v.gender !== 'female').map(v => ({value: v.name, label: v.isCustom ? `${v.style} (Admin)` : v.style}))}
+                options={[
+                  {value: 'auto', label: 'Avtomatik (Admin faol ovozlaridan)'},
+                  ...voiceCatalog.filter(v => v.gender !== 'female' && v.enabled !== false).map(v => ({value: v.name, label: v.isCustom ? `${v.style} (Admin)` : v.style})),
+                ]}
               />
               <Dropdown
                 label="Ayol qahramonlar ovozi"
                 disabled={busy}
                 value={navoiyVoices.female}
                 onChange={v => setNavoiyVoices(prev => ({...prev, female: v}))}
-                options={voiceCatalog.filter(v => v.gender !== 'male').map(v => ({value: v.name, label: v.isCustom ? `${v.style} (Admin)` : v.style}))}
+                options={[
+                  {value: 'auto', label: 'Avtomatik (Admin faol ovozlaridan)'},
+                  ...voiceCatalog.filter(v => v.gender !== 'male' && v.enabled !== false).map(v => ({value: v.name, label: v.isCustom ? `${v.style} (Admin)` : v.style})),
+                ]}
               />
             </div>
           )}
