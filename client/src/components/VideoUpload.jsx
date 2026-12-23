@@ -22,7 +22,7 @@ export default function VideoUpload({limit, file, setFile, locked}) {
       onDragLeave={()=>setDrag(false)} onDrop={e=>{e.preventDefault();setDrag(false);choose(e.dataTransfer.files[0])}}>
       <input disabled={locked} type="file" accept=".mp4,.mov,.mkv,.webm" onChange={e=>{choose(e.target.files[0]);e.target.value=""}}/>
       {previewUrl ? <>
-        <video controls src={previewUrl} onClick={e=>e.preventDefault()} style={{width:'100%',borderRadius:12,maxHeight:260,background:'#000'}}/>
+        <video controls controlsList="nodownload noplaybackrate" disablePictureInPicture src={previewUrl} onClick={e=>e.preventDefault()} style={{width:'100%',borderRadius:12,maxHeight:260,background:'#000'}}/>
         <b>{file.name}</b>
         <span>{(file.size/1024**2).toFixed(2)} MB</span>
         {!locked && <em>Boshqa video tanlash</em>}

@@ -72,7 +72,7 @@ a:focus-visible,button:focus-visible{outline:3px solid #48a88d;outline-offset:3p
 @media(max-width:1100px){.sidebar{width:220px;padding:0 12px}.workspace{margin-left:220px}.workspace .bar{padding:0 24px}.workspace main{padding:28px 24px}.workspace .grid{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:640px){.sidebar{position:sticky;top:0;width:100%;height:auto;padding:0 14px;border-right:0;border-bottom:1px solid #dfe7e8}.brand{height:62px;border:0;font-size:19px}.brand .logo{width:32px;height:32px}.nav-caption,.sidebar-footer,.nav-description{display:none}.sidebar nav{grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;padding-bottom:12px}.nav-item{padding:10px 5px;gap:6px;justify-content:center;border-radius:9px}.nav-item b{font-size:11px}.nav-item svg{width:17px;height:17px}.workspace{margin-left:0}.workspace .bar{height:50px;padding:0 18px}.workspace main{padding:24px 16px}.workspace h1{font-size:29px}.workspace .drop{padding:36px 12px}.workspace .coming-soon{padding:28px}.workspace-name{font-size:11px}}
 .workspace .bar{justify-content:flex-end}
-.workspace main>.grid{margin-top:0}.workspace main>.coming-soon{margin-top:0}
+.workspace main>.grid{margin-top:0}.workspace main>.coming-soon{margin:0 auto}
 .dropdown{position:relative;min-width:0}
 .dropdown-label{display:block;font-weight:600;margin-bottom:8px}
 .dropdown-trigger{display:flex;align-items:center;justify-content:space-between;gap:12px;background:#fff;color:#213c45;border:1px solid #d8e2e6;text-align:left;font-weight:400;padding:13px 15px;min-height:49px;transition:border-color .15s,box-shadow .15s}
