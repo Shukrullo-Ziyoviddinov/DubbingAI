@@ -268,3 +268,17 @@ def test_enabled_navoiy_voice_pool_multi_speaker_casting(tmp_path, monkeypatch):
     assert assigned['SPK_F1']['voice'] == custom_f['id']
     assert assigned['SPK_F2']['voice'] == 'navoiy_female_mature'
     assert assigned['SPK_C1']['voice'] == 'navoiy_child'
+
+    job_multi = JobInput(
+        sourceLanguage='en',
+        targetLanguage='uz',
+        ttsProvider='navoiy',
+        navoiyVoices={'male': ['navoiy_male_young', custom_m['id']], 'female': [custom_f['id'], 'navoiy_female_mature']},
+    )
+    assigned_multi = voice_manager.cast(
+        speakers[:4], {}, 'navoiy-tts', provider='navoiy', defaults=job_multi.navoiyVoices
+    )
+    assert assigned_multi['SPK_M1']['voice'] == 'navoiy_male_young'
+    assert assigned_multi['SPK_M2']['voice'] == custom_m['id']
+    assert assigned_multi['SPK_F1']['voice'] == custom_f['id']
+    assert assigned_multi['SPK_F2']['voice'] == 'navoiy_female_mature'

@@ -67,13 +67,17 @@ def _pick_navoiy_voice(
     used: set[str],
     gender: str,
     age_group: str,
+    allowed_ids: set[str] | None = None,
 ) -> str:
     """Pick the best distinct enabled Navoiy voice matching gender and ageGroup."""
-    pool = [
-        (vid, info)
-        for vid, info in navoiy_all.items()
-        if vid != 'navoiy_clone' and info.get('enabled', True)
-    ]
+    if allowed_ids:
+        pool = [(vid, info) for vid, info in navoiy_all.items() if vid in allowed_ids]
+    else:
+        pool = [
+            (vid, info)
+            for vid, info in navoiy_all.items()
+            if vid != 'navoiy_clone' and info.get('enabled', True)
+        ]
     if not pool:
         return 'navoiy_clone'
 
@@ -128,7 +132,12 @@ def cast(speakers, existing, model, provider='gemini', defaults=None):
         age_group=speaker.get('ageGroup','unknown')
         if provider == 'navoiy':
             chosen = (defaults.get('child') if age_group == 'child' else None) or defaults.get(gender)
-            if chosen and chosen != 'auto' and chosen in navoiy_all:
+            if isinstance(chosen, list):
+                valid_list = {v for v in chosen if isinstance(v, str) and v in navoiy_all}
+                default_voice = _pick_navoiy_voice(
+                    navoiy_all, used, gender, age_group, allowed_ids=valid_list or None
+                )
+            elif isinstance(chosen, str) and chosen and chosen != 'auto' and chosen in navoiy_all:
                 default_voice = chosen
             else:
                 default_voice = _pick_navoiy_voice(navoiy_all, used, gender, age_group)

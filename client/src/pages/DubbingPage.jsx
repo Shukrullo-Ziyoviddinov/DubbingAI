@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import Header from '../components/Header'
 import Dropdown from '../components/Dropdown'
+import MultiVoiceDropdown from '../components/MultiVoiceDropdown'
 import Sidebar from '../components/Sidebar'
 import VideoUpload from '../components/VideoUpload'
 import LanguageSelector from '../components/LanguageSelector'
@@ -10,7 +11,7 @@ import DownloadResult from '../components/DownloadResult'
 import AccessGate from '../components/AccessGate'
 import AdminPanel from '../components/AdminPanel'
 import useDubbingJob from '../hooks/useDubbingJob'
-import { api, getDeviceId } from '../services/api'
+import { API_BASE, api, getDeviceId } from '../services/api'
 
 export default function DubbingPage() {
   const [page, setPage] = useState(()=>['subtitles','speech','admin'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'dubbing')
@@ -36,7 +37,7 @@ export default function DubbingPage() {
   const {health, job, busy, action, error, send, remove, sending, percent, cancel} = useDubbingJob()
   const [source, setSource] = useState('auto')
   const [ttsProvider, setTtsProvider] = useState('gemini')
-  const [navoiyVoices, setNavoiyVoices] = useState({male: 'auto', female: 'auto'})
+  const [navoiyVoices, setNavoiyVoices] = useState({male: [], female: []})
   const [selection, setSelection] = useState(null)
   const [voiceCatalog, setVoiceCatalog] = useState([])
   const [voiceBusy, setVoiceBusy] = useState(false)
@@ -121,25 +122,19 @@ export default function DubbingPage() {
           />
           {activeProvider === 'navoiy' && !done && voiceCatalog.length > 0 && (
             <div className="track">
-              <Dropdown
-                label="Erkak qahramonlar ovozi"
+              <MultiVoiceDropdown
+                label="Erkak qahramonlar ovozlari"
                 disabled={busy}
                 value={navoiyVoices.male}
                 onChange={v => setNavoiyVoices(prev => ({...prev, male: v}))}
-                options={[
-                  {value: 'auto', label: 'Avtomatik (Admin faol ovozlaridan)'},
-                  ...voiceCatalog.filter(v => v.gender !== 'female' && v.enabled !== false).map(v => ({value: v.name, label: v.isCustom ? `${v.style} (Admin)` : v.style})),
-                ]}
+                options={voiceCatalog.filter(v => v.gender !== 'female' && v.enabled !== false).map(v => ({value: v.name, label: v.isCustom ? `${v.style} (Admin)` : v.style, audioUrl: v.audioUrl ? API_BASE + v.audioUrl : null}))}
               />
-              <Dropdown
-                label="Ayol qahramonlar ovozi"
+              <MultiVoiceDropdown
+                label="Ayol qahramonlar ovozlari"
                 disabled={busy}
                 value={navoiyVoices.female}
                 onChange={v => setNavoiyVoices(prev => ({...prev, female: v}))}
-                options={[
-                  {value: 'auto', label: 'Avtomatik (Admin faol ovozlaridan)'},
-                  ...voiceCatalog.filter(v => v.gender !== 'male' && v.enabled !== false).map(v => ({value: v.name, label: v.isCustom ? `${v.style} (Admin)` : v.style})),
-                ]}
+                options={voiceCatalog.filter(v => v.gender !== 'male' && v.enabled !== false).map(v => ({value: v.name, label: v.isCustom ? `${v.style} (Admin)` : v.style, audioUrl: v.audioUrl ? API_BASE + v.audioUrl : null}))}
               />
             </div>
           )}
