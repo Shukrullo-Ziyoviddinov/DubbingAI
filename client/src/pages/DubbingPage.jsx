@@ -127,14 +127,14 @@ export default function DubbingPage() {
                 disabled={busy}
                 value={navoiyVoices.male}
                 onChange={v => setNavoiyVoices(prev => ({...prev, male: v}))}
-                options={voiceCatalog.filter(v => v.gender !== 'female' && v.enabled !== false).map(v => ({value: v.name, label: v.isCustom ? `${v.style} (Admin)` : v.style, audioUrl: v.audioUrl ? API_BASE + v.audioUrl : null}))}
+                options={voiceCatalog.filter(v => v.gender === 'male' && v.enabled !== false).map(v => ({value: v.name, label: v.isCustom ? `${v.style} (Admin)` : v.style, audioUrl: v.audioUrl ? API_BASE + v.audioUrl : null}))}
               />
               <MultiVoiceDropdown
                 label="Ayol qahramonlar ovozlari"
                 disabled={busy}
                 value={navoiyVoices.female}
                 onChange={v => setNavoiyVoices(prev => ({...prev, female: v}))}
-                options={voiceCatalog.filter(v => v.gender !== 'male' && v.enabled !== false).map(v => ({value: v.name, label: v.isCustom ? `${v.style} (Admin)` : v.style, audioUrl: v.audioUrl ? API_BASE + v.audioUrl : null}))}
+                options={voiceCatalog.filter(v => v.gender === 'female' && v.enabled !== false).map(v => ({value: v.name, label: v.isCustom ? `${v.style} (Admin)` : v.style, audioUrl: v.audioUrl ? API_BASE + v.audioUrl : null}))}
               />
             </div>
           )}
