@@ -133,6 +133,37 @@ def _resample_audio(samples: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray
     return librosa.resample(np.asarray(samples, dtype=np.float32), orig_sr=src_sr, target_sr=dst_sr)
 
 
+def _denoise_audio_array(
+    samples: np.ndarray,
+    sr: int,
+) -> np.ndarray:
+    """Remove only sub-bass DC/rumble (<70 Hz) without muffling speech consonants."""
+    arr = np.asarray(samples, dtype=np.float32)
+    if len(arr) < int(0.1 * sr):
+        return arr
+    try:
+        in_wav = _write_mono_wav_bytes(arr, sr)
+        proc = subprocess.run(
+            [
+                settings.ffmpeg_path, '-y', '-v', 'error',
+                '-f', 'wav', '-i', 'pipe:0',
+                '-af', 'highpass=f=70',
+                '-ac', '1', '-ar', str(sr), '-c:a', 'pcm_s16le',
+                '-f', 'wav', 'pipe:1',
+            ],
+            input=in_wav,
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+        cleaned, _ = sf.read(io.BytesIO(proc.stdout), dtype='float32')
+        if cleaned.ndim > 1:
+            cleaned = np.mean(cleaned, axis=1)
+        return cleaned
+    except Exception:
+        return arr
+
+
 def _trim_silence(samples: np.ndarray, sr: int, threshold: float = 0.012) -> np.ndarray:
     if len(samples) < int(0.5 * sr):
         return samples
@@ -317,6 +348,7 @@ def save_custom_navoiy_voice(
         samples, sr = sf.read(str(tmp_wav), dtype='float32')
         if samples.ndim > 1:
             samples = np.mean(samples, axis=1)
+        samples = _denoise_audio_array(samples, sr)
         trimmed = _trim_silence(samples, sr)
         if len(trimmed) < int(1.5 * sr):
             raise ValueError('Audio kamida 1.5 soniya aniq nutq bo‘lishi kerak')
@@ -451,17 +483,7 @@ def build_navoiy_instruction(
                     break
             if matched:
                 break
-        if pace == 'fast':
-            base_instruct = base_instruct.rstrip('.') + ', with a quicker pace.'
-        elif pace == 'slow':
-            base_instruct = base_instruct.rstrip('.') + ', with a slower pace.'
 
-    if age_group == 'child':
-        base_instruct = base_instruct.rstrip('.') + ', with a light childlike tone.'
-    elif age_group == 'senior':
-        base_instruct = base_instruct.rstrip('.') + ', with a mature older tone.'
-
-    base_instruct = base_instruct.rstrip('.') + ', with clear, expressive dubbing articulation.'
     return base_instruct.strip() + '<|endofprompt|>'
 
 
@@ -473,6 +495,10 @@ def _load_prompt_16k(ref_wav: Path):
         data = np.mean(data, axis=1)
     if sr != REF_SAMPLE_RATE:
         data = _resample_audio(data, sr, REF_SAMPLE_RATE)
+    # Keep prompt concise (max 5s active speech) without muffling filters.
+    max_samples = REF_SAMPLE_RATE * 5
+    if len(data) > max_samples:
+        data = _trim_silence(data[:max_samples], REF_SAMPLE_RATE)
     return torch.from_numpy(np.asarray(data, dtype=np.float32)).unsqueeze(0)
 
 
@@ -502,18 +528,20 @@ def synthesize_navoiy_segment(
     prompt_16k = _load_prompt_16k(ref_wav)
     instruction = build_navoiy_instruction(perf, gender=gender, age_group=age_group)
 
-    speed = 0.94
+    speed = 1.0
     if perf:
         pace = str(perf.get('pace') or '').strip().lower()
         if pace == 'fast':
-            speed = 1.02
+            speed = 1.06
         elif pace == 'slow':
-            speed = 0.88
+            speed = 0.90
 
     with torch.inference_mode():
         if hasattr(model, 'inference_instruct2'):
             try:
-                outputs = model.inference_instruct2(cleaned, instruction, prompt_16k, stream=False, speed=speed)
+                outputs = model.inference_instruct2(
+                    cleaned, instruction, prompt_16k, stream=False, speed=speed, text_frontend=False
+                )
             except TypeError:
                 outputs = model.inference_instruct2(cleaned, instruction, prompt_16k, stream=False)
         else:
@@ -532,6 +560,10 @@ def synthesize_navoiy_segment(
     model_sr = int(getattr(model, 'sample_rate', NAVOIY_SAMPLE_RATE) or NAVOIY_SAMPLE_RATE)
     if model_sr != NAVOIY_SAMPLE_RATE:
         audio = _resample_audio(audio, model_sr, NAVOIY_SAMPLE_RATE)
+    fade = min(int(0.005 * NAVOIY_SAMPLE_RATE), len(audio) // 4)
+    if fade > 0:
+        audio[:fade] *= np.linspace(0.0, 1.0, fade, dtype=np.float32)
+        audio[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)
 
     raw_wav = _write_mono_wav_bytes(audio, NAVOIY_SAMPLE_RATE)
     duration = len(audio) / float(NAVOIY_SAMPLE_RATE)

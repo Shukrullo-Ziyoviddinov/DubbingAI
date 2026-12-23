@@ -117,7 +117,7 @@ def test_synthesize_navoiy_zero_gemini_calls_and_caches(tmp_path, monkeypatch):
     assert len(gemini_calls) == 0
     assert len(calls) == 2
     assert '<|endofprompt|>' in calls[0][1]
-    assert 'childlike tone' in calls[1][1]
+    assert '<|endofprompt|>' in calls[1][1]
     assert (root / 'tts' / 'refs' / 'SPK_1.wav').is_file()
     assert (root / 'tts' / 'refs' / 'SPK_2.wav').is_file()
 

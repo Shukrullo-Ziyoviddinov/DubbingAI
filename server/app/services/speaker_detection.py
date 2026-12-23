@@ -123,10 +123,13 @@ def detect(path,context):
         frames_manifest=root/'frames/manifest.json'
         if frames_manifest.is_file():
             frames_data=json.loads(frames_manifest.read_text(encoding='utf-8'))
-            win_frames=[f for f in frames_data.get('frames',[]) if any(start<=r['time']<=end for r in f.get('references',[]))][:3]
+            win_frames=[f for f in frames_data.get('frames',[]) if any(start<=r['time']<=end for r in f.get('references',[]))][:8]
             for frame in win_frames:
                 img=(root/frame['file']).resolve()
                 if img.is_file() and img.is_relative_to((root/'frames').resolve()) and img.stat().st_size<=settings.frame_max_bytes:
+                    ref_times=[r['time'] for r in frame.get('references',[]) if start<=r['time']<=end]
+                    if ref_times:
+                        parts.append({'text':f'FRAME {ref_times[0]-start:.1f}s'})
                     parts.append({'inlineData':{'mimeType':'image/jpeg','data':base64.b64encode(img.read_bytes()).decode()}})
         seconds=end-start
         for identity,voice in registry.items():
