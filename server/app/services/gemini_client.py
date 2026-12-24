@@ -139,8 +139,11 @@ class GeminiClient:
                     self.db.execute('DELETE FROM calls WHERE key=?',(key,))
                     self.db.commit()
                     raise AIError('Gemini bepul limiti tugadi. Keyinroq davom ettiring.')
+                if response.status_code in (500, 502, 503, 504) and attempt < 2:
+                    self.sleep(3.0 * (attempt + 1))
+                    continue
                 if response.is_error:
-                    if response.status_code in (400,401,403,404,429):
+                    if response.status_code in (400,401,403,404,429,500,502,503,504):
                         self.db.execute('DELETE FROM calls WHERE key=?',(key,))
                         self.db.commit()
                     raise AIError('Gemini so‘rovi bajarilmadi (HTTP '+str(response.status_code)+')')
