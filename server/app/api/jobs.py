@@ -176,6 +176,14 @@ async def start(request: Request, track: int | None = None, doc=Depends(existing
         return_document=ReturnDocument.AFTER)
     if not updated:
         raise HTTPException(409, "Yuklangan audio trekli video kerak yoki vazifa allaqachon boshlangan")
+    if doc.get("status") in ("failed", "cancelled"):
+        import sqlite3
+
+        db_path = request.app.state.store.path(doc["jobId"]) / "ai_usage.sqlite"
+        if db_path.is_file():
+            with sqlite3.connect(db_path) as conn:
+                conn.execute("DELETE FROM calls WHERE state=?", ("pending",))
+                conn.commit()
     request.app.state.wake.set()
     return read(updated)
 
