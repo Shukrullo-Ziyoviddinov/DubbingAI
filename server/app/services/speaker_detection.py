@@ -124,21 +124,29 @@ def _collect_speaker_audio(files, turns: list[dict], speaker_id: str, max_second
 
 
 def _estimate_f0_stats(samples: np.ndarray, sr: int = 16000) -> tuple[float | None, float | None, int]:
-    if len(samples) < int(0.5 * sr):
+    if len(samples) < int(0.6 * sr):
         return None, None, 0
     try:
         import librosa
 
-        frame_length = 1024
+        frame_length = 2048
         hop_length = 256
         rms = librosa.feature.rms(y=samples, frame_length=frame_length, hop_length=hop_length)[0]
         if len(rms) == 0:
             return None, None, 0
-        thresh = max(0.008, float(np.percentile(rms, 90)) * 0.22)
-        f0 = librosa.yin(samples, fmin=65.0, fmax=400.0, sr=sr, frame_length=frame_length, hop_length=hop_length)
+        thresh = max(0.010, float(np.percentile(rms, 90)) * 0.25)
+        f0, voiced_flag, voiced_probs = librosa.pyin(
+            samples, fmin=75.0, fmax=320.0, sr=sr, frame_length=frame_length, hop_length=hop_length
+        )
         n = min(len(rms), len(f0))
-        voiced = f0[:n][(rms[:n] > thresh) & (f0[:n] >= 70.0) & (f0[:n] <= 360.0)]
-        if len(voiced) < 10:
+        mask = (
+            (rms[:n] > thresh)
+            & voiced_flag[:n]
+            & (voiced_probs[:n] >= 0.50)
+            & np.isfinite(f0[:n])
+        )
+        voiced = f0[:n][mask]
+        if len(voiced) < 15:
             return None, None, int(len(voiced))
         return float(np.median(voiced)), float(np.percentile(voiced, 25)), int(len(voiced))
     except Exception:
@@ -191,10 +199,10 @@ def refine_speakers_acoustically(files, registry: dict[str, dict], turns: list[d
         audio = _collect_speaker_audio(files, turns, sid)
         audios[sid] = audio
         med_f0, p25_f0, voiced_cnt = _estimate_f0_stats(audio)
-        if med_f0 is not None and voiced_cnt >= 12 and info.get('ageGroup') != 'child':
-            if med_f0 < 150.0:
+        if med_f0 is not None and voiced_cnt >= 15 and info.get('ageGroup') != 'child':
+            if med_f0 < 142.0:
                 info['gender'] = 'male'
-            elif med_f0 > 185.0 and (p25_f0 or 0.0) > 160.0:
+            elif med_f0 > 195.0 and (p25_f0 or 0.0) > 170.0:
                 info['gender'] = 'female'
 
     embeddings: dict[str, np.ndarray] = {}
@@ -243,6 +251,94 @@ def refine_speakers_acoustically(files, registry: dict[str, dict], turns: list[d
                 t['speakerId'] = remap[t['speakerId']]
         for dup_id in remap:
             registry.pop(dup_id, None)
+
+
+class SpeakerVerifyItem(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    speakerId: str
+    gender: Literal['female', 'male', 'unknown']
+    ageGroup: Literal['child', 'young', 'adult', 'senior', 'unknown'] = 'unknown'
+
+
+class SpeakerVerifyResult(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    speakers: list[SpeakerVerifyItem]
+
+
+def _extract_frame_jpeg(video_path, timestamp: float) -> bytes | None:
+    import subprocess
+
+    try:
+        proc = subprocess.run(
+            [
+                settings.ffmpeg_path, '-v', 'error', '-ss', f'{max(0.0, timestamp):.3f}',
+                '-i', str(video_path), '-frames:v', '1',
+                '-vf', 'scale=512:-2', '-q:v', '4', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1',
+            ],
+            check=True,
+            capture_output=True,
+            timeout=15,
+        )
+        return proc.stdout if len(proc.stdout) > 200 else None
+    except Exception:
+        return None
+
+
+def verify_speakers_multimodal(video_path, root, files, registry: dict[str, dict], context) -> None:
+    """Confirm each speaker's gender and ageGroup using BOTH their exact speaking frame and 3s audio clip."""
+    if not registry or not files or not getattr(context, 'generate', None):
+        return
+    parts: list[dict] = [{
+        'text': (
+            'Verify the gender (female, male, unknown) and approximate ageGroup '
+            '(child, young, adult, senior, unknown) of each speaker below by checking BOTH '
+            'their video frame (person speaking at that timestamp) AND their voice audio clip. '
+            'Pay close attention: never label an adult male as female or a female as male.'
+        )
+    }]
+    audio_seconds = 0.0
+    for sid, info in registry.items():
+        ref = info.get('reference') or {}
+        start = float(ref.get('start', 0.0))
+        end = float(ref.get('end', start + 2.5))
+        mid = (start + end) / 2.0
+        parts.append({'text': f'{sid} (draft gender={info.get("gender")}, age={info.get("ageGroup")})'})
+        frame_bytes = _extract_frame_jpeg(video_path, mid)
+        if frame_bytes:
+            parts.append({'inlineData': {'mimeType': 'image/jpeg', 'data': base64.b64encode(frame_bytes).decode()}})
+        try:
+            clip = read_clip(files, start, min(end, start + 3.5))
+            if len(clip) > 0:
+                parts.append(audio_part(clip))
+                audio_seconds += len(clip) / 16000.0
+        except Exception:
+            pass
+
+    if audio_seconds <= 0.0:
+        return
+    try:
+        payload = {
+            'contents': [{'role': 'user', 'parts': parts}],
+            'generationConfig': {
+                'temperature': 0,
+                'responseMimeType': 'application/json',
+                'responseJsonSchema': response_schema(SpeakerVerifyResult),
+            },
+        }
+        response = context.generate(root, settings.gemini_analysis_model, payload, audio_seconds=audio_seconds)
+        candidate = response.get('candidates', [{}])[0]
+        if candidate.get('finishReason') != 'STOP':
+            return
+        text = ''.join(p.get('text', '') for p in candidate.get('content', {}).get('parts', []) if not p.get('thought'))
+        parsed = SpeakerVerifyResult.model_validate_json(text)
+        for item in parsed.speakers:
+            if item.speakerId in registry:
+                if item.gender in ('male', 'female'):
+                    registry[item.speakerId]['gender'] = item.gender
+                if item.ageGroup != 'unknown':
+                    registry[item.speakerId]['ageGroup'] = item.ageGroup
+    except Exception:
+        return
 
 
 def detect(path,context):
@@ -307,6 +403,7 @@ def detect(path,context):
         text=''.join(p.get('text','') for p in candidate.get('content',{}).get('parts',[]) if not p.get('thought'))
         integrate(Diarization.model_validate_json(text),registry,turns,start,end-start)
     refine_speakers_acoustically(files,registry,turns)
+    verify_speakers_multimodal(path,root,files,registry,context)
     turns.sort(key=lambda t:(t['start'],t['end']))
     overlaps=[]
     for i,turn in enumerate(turns):
@@ -318,7 +415,14 @@ def detect(path,context):
                     speakerIds=[turn['speakerId'],other['speakerId']]))
     for seg in transcript['segments']:
         matching=[t for t in turns if t['start']<seg['end'] and t['end']>seg['start']]
-        seg['speakerIds']=sorted({t['speakerId'] for t in matching if t['speakerId']})
+        overlap_by_sid={}
+        for t in matching:
+            sid=t.get('speakerId')
+            if not sid:
+                continue
+            ov=max(0.0,min(t['end'],seg['end'])-max(t['start'],seg['start']))
+            overlap_by_sid[sid]=overlap_by_sid.get(sid,0.0)+ov
+        seg['speakerIds']=sorted(overlap_by_sid,key=lambda s:(-overlap_by_sid[s],s))
         seg['speakerUncertain']=not matching or any(t['uncertain'] or not t['speakerId'] for t in matching)
     output=dict(speakers=list(registry.values()),turns=turns,overlaps=overlaps,segments=transcript['segments'],
                 manualReviewRequired=True,method='gemini_reference_audio')
