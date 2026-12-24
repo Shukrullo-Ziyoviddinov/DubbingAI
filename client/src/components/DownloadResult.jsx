@@ -4,8 +4,6 @@ import Dropdown from './Dropdown'
 const base = import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000'
 const FORMATS = [
   {value: 'mp4', label: 'MP4 · Dublaj qilingan video'},
-  {value: 'mkv', label: 'MKV · Dublaj qilingan video'},
-  {value: 'wav', label: 'WAV · Yuqori sifatli audio'},
   {value: 'mp3', label: 'MP3 · Ixcham audio'},
 ]
 

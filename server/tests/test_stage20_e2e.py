@@ -166,7 +166,7 @@ def test_full_17_stage_e2e_pipeline(client, monkeypatch, tmp_path):
         assert job['export']['verified'] is True
         assert job['qc']['passed'] is True
 
-        for fmt in ('mp4', 'mkv', 'wav', 'mp3'):
+        for fmt in ('mp4', 'mp3'):
             assert client.get(f'/api/jobs/{uid}/download?format={fmt}').status_code == 200
 
         assert client.post(f'/api/jobs/{uid}/download/confirm').status_code == 200

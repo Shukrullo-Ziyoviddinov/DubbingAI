@@ -15,8 +15,6 @@ router = APIRouter(prefix='/api/jobs')
 
 MEDIA_TYPES = {
     'mp4': ('output/dubbed.mp4', 'video/mp4', 'dubbed.mp4'),
-    'mkv': ('output/dubbed.mkv', 'video/x-matroska', 'dubbed.mkv'),
-    'wav': ('output/dubbed.wav', 'audio/wav', 'dubbed.wav'),
     'mp3': ('output/dubbed.mp3', 'audio/mpeg', 'dubbed.mp3'),
 }
 
@@ -34,7 +32,7 @@ def export_manifest(request: Request, doc=Depends(existing)):
 @router.get('/{job_id}/download')
 def download_file(
     request: Request,
-    format: Literal['mp4', 'mkv', 'wav', 'mp3'] = 'mp4',
+    format: Literal['mp4', 'mp3'] = 'mp4',
     mode: Literal['stream', 'url'] = 'stream',
     doc=Depends(existing),
 ):

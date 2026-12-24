@@ -65,13 +65,11 @@ def test_export_video_mp4_mkv_wav_mp3_and_preserve_original(tmp_path, monkeypatc
     assert out['verified'] is True
     assert out['videoReencoded'] is False
     assert out['originalAudioPreserved'] is True
-    for ext in ('mp4', 'mkv', 'wav', 'mp3'):
+    for ext in ('mp4', 'mp3'):
         assert (tmp_path / f'output/dubbed.{ext}').is_file()
 
     manifest = json.loads((tmp_path / 'output/manifest.json').read_text(encoding='utf-8'))
     assert manifest['formats']['mp4']['audioStreams'] == 2
-    assert manifest['formats']['mkv']['audioStreams'] == 2
-    assert manifest['formats']['wav']['audioStreams'] == 1
     assert manifest['formats']['mp3']['audioStreams'] == 1
 
 
@@ -97,7 +95,6 @@ def test_export_video_without_original_audio(tmp_path, monkeypatch):
     assert out['originalAudioPreserved'] is False
     manifest = json.loads((tmp_path / 'output/manifest.json').read_text(encoding='utf-8'))
     assert manifest['formats']['mp4']['audioStreams'] == 1
-    assert manifest['formats']['mkv']['audioStreams'] == 1
 
 
 def test_download_and_export_endpoints(client):
@@ -107,11 +104,11 @@ def test_download_and_export_endpoints(client):
     try:
         (root / 'output').mkdir(exist_ok=True)
         (root / 'output/manifest.json').write_text('{"verified": true}', encoding='utf-8')
-        for ext in ('mp4', 'mkv', 'wav', 'mp3'):
+        for ext in ('mp4', 'mp3'):
             (root / f'output/dubbed.{ext}').write_bytes(b'data')
 
         assert client.get(f'/api/jobs/{uid}/export').status_code == 200
-        for ext in ('mp4', 'mkv', 'wav', 'mp3'):
+        for ext in ('mp4', 'mp3'):
             assert client.get(f'/api/jobs/{uid}/download?format={ext}').status_code == 200
         assert client.get(f'/api/jobs/{uid}/download?format=avi').status_code == 422
     finally:

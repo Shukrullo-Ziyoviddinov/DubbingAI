@@ -159,18 +159,7 @@ def export_video(path: Path, context) -> dict:
     _mux_container(path, dubbed_wav, mp4_path, 'mp4', keep_original, selected_track, orig_lang)
 
     context.check_stop()
-    context.report(45)
-
-    mkv_path = output_dir / 'dubbed.mkv'
-    _mux_container(path, dubbed_wav, mkv_path, 'mkv', keep_original, selected_track, orig_lang)
-
-    context.check_stop()
-    context.report(70)
-
-    wav_out = output_dir / 'dubbed.wav'
-    tmp_wav = output_dir / 'dubbed.tmp.wav'
-    shutil.copyfile(dubbed_wav, tmp_wav)
-    tmp_wav.replace(wav_out)
+    context.report(55)
 
     mp3_out = output_dir / 'dubbed.mp3'
     tmp_mp3 = output_dir / 'dubbed.tmp.mp3'
@@ -199,8 +188,6 @@ def export_video(path: Path, context) -> dict:
 
     files = {
         'mp4': {'file': 'output/dubbed.mp4', **_ffprobe_verify(mp4_path, expect_video=True, min_audio_streams=min_streams)},
-        'mkv': {'file': 'output/dubbed.mkv', **_ffprobe_verify(mkv_path, expect_video=True, min_audio_streams=min_streams)},
-        'wav': {'file': 'output/dubbed.wav', **_ffprobe_verify(wav_out, expect_video=False, min_audio_streams=1)},
         'mp3': {'file': 'output/dubbed.mp3', **_ffprobe_verify(mp3_out, expect_video=False, min_audio_streams=1)},
     }
 
@@ -222,8 +209,6 @@ def export_video(path: Path, context) -> dict:
         job_id = context.doc.get('jobId') or root.name
         r2_types = {
             'dubbed.mp4': 'video/mp4',
-            'dubbed.mkv': 'video/x-matroska',
-            'dubbed.wav': 'audio/wav',
             'dubbed.mp3': 'audio/mpeg',
             'manifest.json': 'application/json',
         }
@@ -240,7 +225,5 @@ def export_video(path: Path, context) -> dict:
         verified=True,
         formats={k: v['file'] for k, v in files.items()},
         mp4SizeBytes=files['mp4']['sizeBytes'],
-        mkvSizeBytes=files['mkv']['sizeBytes'],
-        wavSizeBytes=files['wav']['sizeBytes'],
         mp3SizeBytes=files['mp3']['sizeBytes'],
     )
