@@ -89,10 +89,18 @@ def normalize_uzbek_text(text: str) -> str:
             sys.path.insert(0, model_dir)
         from uztts.normalize import normalize  # type: ignore
 
-        return re.sub(r"\s+", " ", str(normalize(text, mode='infer'))).strip()
+        cleaned = re.sub(r"\s+", " ", str(normalize(text, mode='infer'))).strip()
     except Exception:
         text = re.sub(r"[‘’`ʼʻ]", "'", text)
-        return re.sub(r"\s+", " ", text).strip()
+        cleaned = re.sub(r"\s+", " ", text).strip()
+    # Join Uzbek hyphenated particles (-da, -ku, -chi, -yu, -ya, -a, -ey) so CosyVoice2
+    # does not treat the hyphen as a pause/break and detach the final syllable.
+    return re.sub(
+        r"(?<=[a-zA-Z'])-(da|ku|chi|yu|ya|a|ey)(?=$|[\s,.!?…\"'])",
+        r"\1",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
 
 
 def parse_navoiy_emotion_spans(text: str) -> list[tuple[str, str | None]]:
@@ -117,7 +125,12 @@ def parse_navoiy_emotion_spans(text: str) -> list[tuple[str, str | None]]:
 
     merged: list[tuple[str, str | None]] = []
     for sub, emo in raw_spans:
-        if merged and (len(sub.split()) < 2 or merged[-1][1] == emo):
+        prev_ends_sentence = bool(merged and re.search(r'[.!?…]\s*$', merged[-1][0]))
+        if merged and (
+            len(sub.split()) < 2
+            or merged[-1][1] == emo
+            or (not prev_ends_sentence and len(sub.split()) < 4)
+        ):
             prev_sub, prev_emo = merged[-1]
             merged[-1] = (f'{prev_sub} {sub}'.strip(), prev_emo or emo)
         else:
@@ -587,6 +600,11 @@ def build_navoiy_instruction(
             if matched:
                 break
 
+    if 'slow pacing' in base_instruct:
+        pace_val = str((perf or {}).get('pace') or '').strip().lower()
+        if pace_val != 'slow':
+            base_instruct = base_instruct.replace('smooth slow pacing', 'natural conversational pacing').replace('slow pacing', 'natural pacing')
+
     return base_instruct.strip() + '<|endofprompt|>'
 
 
@@ -635,21 +653,22 @@ def _synthesize_single_span(
     return np.concatenate(chunks, axis=-1).astype(np.float32)
 
 
-def _concat_with_crossfade(parts: list[np.ndarray], sample_rate: int, fade_ms: int = 25) -> np.ndarray:
+def _concat_with_crossfade(parts: list[np.ndarray], sample_rate: int, fade_ms: int = 20) -> np.ndarray:
     if len(parts) == 1:
         return parts[0]
+    gap = np.zeros(int(sample_rate * 0.05), dtype=np.float32)
     fade_samples = int(sample_rate * fade_ms / 1000)
-    out = parts[0]
-    for nxt in parts[1:]:
-        n = min(fade_samples, len(out) // 3, len(nxt) // 3)
+    smoothed: list[np.ndarray] = []
+    for idx, part in enumerate(parts):
+        arr = np.asarray(part, dtype=np.float32).copy()
+        n = min(fade_samples, len(arr) // 4)
         if n > 0:
-            w_out = np.linspace(1.0, 0.0, n, dtype=np.float32)
-            w_in = np.linspace(0.0, 1.0, n, dtype=np.float32)
-            cross = out[-n:] * w_out + nxt[:n] * w_in
-            out = np.concatenate([out[:-n], cross, nxt[n:]], axis=-1)
-        else:
-            out = np.concatenate([out, nxt], axis=-1)
-    return out
+            arr[:n] *= np.linspace(0.0, 1.0, n, dtype=np.float32)
+            arr[-n:] *= np.linspace(1.0, 0.0, n, dtype=np.float32)
+        if idx > 0:
+            smoothed.append(gap)
+        smoothed.append(arr)
+    return np.concatenate(smoothed, axis=-1)
 
 
 def synthesize_navoiy_segment(
@@ -680,9 +699,9 @@ def synthesize_navoiy_segment(
     if perf:
         pace = str(perf.get('pace') or '').strip().lower()
         if pace == 'fast':
-            speed = 1.06
+            speed = 1.04
         elif pace == 'slow':
-            speed = 0.90
+            speed = 0.92
 
     span_audios: list[np.ndarray] = []
     used_instructions: list[str] = []
@@ -690,6 +709,8 @@ def synthesize_navoiy_segment(
         cleaned = normalize_uzbek_text(sub_text)
         if not cleaned:
             continue
+        if cleaned[-1] not in '.!?…':
+            cleaned += '.'
         span_perf = {**(perf or {}), 'emotion': span_emo} if span_emo else perf
         instruction = build_navoiy_instruction(span_perf, gender=gender, age_group=age_group)
         used_instructions.append(instruction)

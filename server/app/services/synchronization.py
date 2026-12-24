@@ -13,7 +13,7 @@ from app.services.gemini_client import AIError, response_schema
 from app.services.tts import SAFE_ID, build_tts_payload, decode_tts_audio
 
 TARGET_SAMPLE_RATE = 24000
-MIN_NATURAL_TEMPO = 0.88
+MIN_NATURAL_TEMPO = 0.97
 MAX_NATURAL_TEMPO = 1.12
 HARD_MAX_TEMPO = 1.15
 SAME_SPEAKER_GAP = 0.06

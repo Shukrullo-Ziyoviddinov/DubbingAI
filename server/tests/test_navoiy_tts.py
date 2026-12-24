@@ -210,6 +210,8 @@ def test_navoiy_inline_emotion_spans_and_special_tokens(tmp_path, monkeypatch):
     )
     assert spans == [("Salom do'stim!", 'xursand'), ('Hozir ketamiz [laughter]', 'pichirlab')]
     assert '[laughter]' in navoiy_tts.normalize_uzbek_text('Hozir ketamiz [laughter]')
+    assert navoiy_tts.normalize_uzbek_text('Lekin Petra, juda ajoyibsan-da.') == 'Lekin Petra, juda ajoyibsanda.'
+    assert navoiy_tts.normalize_uzbek_text('Erimni boqishim kerak-da.') == 'Erimni boqishim kerakda.'
 
     ref = tmp_path / 'ref.wav'
     ref.write_bytes(_make_wav_bytes(2.0, sr=16000))
@@ -233,6 +235,9 @@ def test_navoiy_inline_emotion_spans_and_special_tokens(tmp_path, monkeypatch):
     assert 'happy' in calls[0][1].lower()
     assert 'whisper' in calls[1][1].lower()
     assert len(wav) > 44
+    mehribon_inst = navoiy_tts.build_navoiy_instruction({'emotion': 'mehribon'})
+    assert 'warm' in mehribon_inst.lower()
+    assert 'slow pacing' not in mehribon_inst.lower()
 
 
 def test_enabled_navoiy_voice_pool_multi_speaker_casting(tmp_path, monkeypatch):
