@@ -60,3 +60,21 @@ def test_acoustic_gender_correction_and_duplicate_merge(monkeypatch):
     assert registry['SPEAKER_02']['gender'] == 'female'
     assert 'SPEAKER_03' not in registry
     assert turns[2]['speakerId'] == 'SPEAKER_01'
+
+
+def test_integrate_never_reuses_id_across_genders():
+    registry, turns = {}, []
+    first = Diarization.model_validate(dict(
+        voices=[dict(label='NEW_1', description='Young man', gender='male', ageGroup='young')],
+        turns=[dict(start=0.5, end=3.5, label='NEW_1', uncertain=False)],
+    ))
+    integrate(first, registry, turns, 0, 60)
+    second = Diarization.model_validate(dict(
+        voices=[dict(label='SPEAKER_01', description='Young woman', gender='female', ageGroup='young')],
+        turns=[dict(start=2.0, end=5.0, label='SPEAKER_01', uncertain=False)],
+    ))
+    integrate(second, registry, turns, 60, 60)
+    assert len(registry) == 2
+    assert registry['SPEAKER_01']['gender'] == 'male'
+    assert registry['SPEAKER_02']['gender'] == 'female'
+    assert turns[1]['speakerId'] == 'SPEAKER_02'

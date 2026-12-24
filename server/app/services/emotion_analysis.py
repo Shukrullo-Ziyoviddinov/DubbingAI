@@ -58,10 +58,13 @@ def validate_result(data,segments,clip_start,clip_end):
     ids=[p.segmentId for p in data.performances]
     if len(ids)!=len(set(ids)) or set(ids)!=expected:
         raise ValueError('Incomplete or duplicate emotion segment IDs')
+    max_dur=clip_end-clip_start
     for performance in data.performances:
         for event in performance.events:
-            if event.end<=event.start or event.end>clip_end-clip_start+.1:
+            if event.end<=event.start or event.end>max_dur+2.0:
                 raise ValueError('Invalid performance event timestamp')
+            if event.end>max_dur:
+                event.end=max_dur
 
 
 def analyze(path,context):
@@ -126,6 +129,17 @@ def analyze(path,context):
             raise ValueError('Incomplete emotion response')
         text=''.join(p.get('text','') for p in candidate.get('content',{}).get('parts',[]) if not p.get('thought'))
         data=Analysis.model_validate_json(text)
+        max_dur=end-start
+        for perf in data.performances:
+            cleaned_events=[]
+            for ev in perf.events:
+                if ev.start>=start and ev.end<=end+1.0 and max_dur<ev.end:
+                    ev.start=max(0.0,ev.start-start)
+                    ev.end=min(max_dur,ev.end-start)
+                if 0.0<=ev.start<ev.end<=max_dur+2.0:
+                    ev.end=min(max_dur,ev.end)
+                    cleaned_events.append(ev)
+            perf.events=cleaned_events
         validate_result(data,group,start,end)
         for performance in data.performances:
             item=performance.model_dump()

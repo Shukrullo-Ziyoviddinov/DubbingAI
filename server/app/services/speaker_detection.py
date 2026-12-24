@@ -76,7 +76,16 @@ def integrate(result,registry,turns,offset,duration):
         if turn.end>duration:
             turn.end=duration
     for voice in result.voices:
-        if voice.label not in registry and any(t.label==voice.label and not t.uncertain for t in result.turns):
+        existing_gender = (registry.get(voice.label) or {}).get('gender', 'unknown')
+        gender_mismatch = (
+            voice.label in registry
+            and voice.gender in ('male', 'female')
+            and existing_gender in ('male', 'female')
+            and voice.gender != existing_gender
+        )
+        if (voice.label not in registry or gender_mismatch) and any(
+            t.label==voice.label and not t.uncertain for t in result.turns
+        ):
             identity=f'SPEAKER_{len(registry)+1:02d}'
             mapping[voice.label]=identity
             first=next(t for t in result.turns if t.label==voice.label and not t.uncertain)
@@ -343,6 +352,122 @@ def verify_speakers_multimodal(video_path, root, files, registry: dict[str, dict
         return
 
 
+def _split_mismatched_chunk_turns(
+    files,
+    registry: dict[str, dict],
+    turns: list[dict],
+    prev_ids: set[str],
+    prev_turn_count: int,
+) -> None:
+    """Split turns in the latest chunk if their vocal F0 clearly contradicts the existing speaker's gender."""
+    if not files or not prev_ids:
+        return
+    chunk_turns = turns[prev_turn_count:]
+    if not chunk_turns:
+        return
+
+    by_sid: dict[str, list[dict]] = {}
+    for t in chunk_turns:
+        sid = t.get('speakerId')
+        if sid and sid in prev_ids and not t.get('uncertain'):
+            by_sid.setdefault(sid, []).append(t)
+
+    for sid, sid_turns in by_sid.items():
+        expected_gender = registry[sid].get('gender', 'unknown')
+        expected_age = registry[sid].get('ageGroup', 'unknown')
+        if expected_gender not in ('male', 'female') or expected_age == 'child':
+            continue
+        audio = _collect_speaker_audio(files, sid_turns, sid, max_seconds=6.0)
+        med_f0, p25_f0, voiced_cnt = _estimate_f0_stats(audio)
+        if med_f0 is None or voiced_cnt < 15:
+            continue
+        actual_gender = None
+        if med_f0 < 142.0:
+            actual_gender = 'male'
+        elif med_f0 > 195.0 and (p25_f0 or 0.0) > 170.0:
+            actual_gender = 'female'
+        if actual_gender and actual_gender != expected_gender:
+            new_id = f'SPEAKER_{len(registry) + 1:02d}'
+            longest = max(sid_turns, key=lambda x: float(x['end']) - float(x['start']))
+            registry[new_id] = dict(
+                id=new_id,
+                name=f'Personaj {len(registry) + 1}',
+                gender=actual_gender,
+                ageGroup='young' if actual_gender == 'female' else 'adult',
+                description=f'Acoustically separated {actual_gender} voice',
+                reference=dict(
+                    start=float(longest['start']),
+                    end=min(float(longest['end']), float(longest['start']) + 3.5),
+                ),
+            )
+            for t in sid_turns:
+                t['speakerId'] = new_id
+
+
+@lru_cache(maxsize=1)
+def _load_pyannote_pipeline():
+    try:
+        import torch
+        from pyannote.audio import Pipeline
+
+        token = settings.hf_token.get_secret_value() or None
+        try:
+            pipe = Pipeline.from_pretrained('pyannote/speaker-diarization-3.1', token=token)
+        except Exception:
+            pipe = Pipeline.from_pretrained('pyannote/speaker-diarization-3.1', local_files_only=True)
+        device = torch.device('cuda' if settings.audio_device != 'cpu' and torch.cuda.is_available() else 'cpu')
+        pipe.to(device)
+        return pipe
+    except Exception:
+        return None
+
+
+def _diarize_with_pyannote(files) -> tuple[dict[str, dict], list[dict]] | None:
+    """Run local GPU/CPU pyannote.audio 3.1 diarization across the full dialogue stems."""
+    if not files:
+        return None
+    pipe = _load_pyannote_pipeline()
+    if pipe is None:
+        return None
+    try:
+        registry: dict[str, dict] = {}
+        turns: list[dict] = []
+        label_map: dict[str, str] = {}
+        longest_by_sid: dict[str, tuple[float, float, float]] = {}
+
+        for stem_path, offset, _dur in files:
+            out = pipe(str(stem_path))
+            ann = getattr(out, 'speaker_diarization', out)
+            for seg, _, raw_label in ann.itertracks(yield_label=True):
+                t_start = round(offset + float(seg.start), 3)
+                t_end = round(offset + float(seg.end), 3)
+                if t_end - t_start < 0.12:
+                    continue
+                key = f'{offset}:{raw_label}' if len(files) > 1 else str(raw_label)
+                if key not in label_map:
+                    sid = f'SPEAKER_{len(registry) + 1:02d}'
+                    label_map[key] = sid
+                    registry[sid] = dict(
+                        id=sid,
+                        name=f'Personaj {len(registry) + 1}',
+                        gender='unknown',
+                        ageGroup='unknown',
+                        description='Pyannote 3.1 clustered speaker',
+                        reference=dict(start=t_start, end=min(t_end, t_start + 3.5)),
+                    )
+                    longest_by_sid[sid] = (t_end - t_start, t_start, t_end)
+                sid = label_map[key]
+                dur_t = t_end - t_start
+                if dur_t > longest_by_sid[sid][0]:
+                    longest_by_sid[sid] = (dur_t, t_start, t_end)
+                    registry[sid]['reference'] = dict(start=t_start, end=min(t_end, t_start + 3.5))
+                turns.append(dict(start=t_start, end=t_end, speakerId=sid, uncertain=False))
+
+        return (registry, turns) if turns else None
+    except Exception:
+        return None
+
+
 def detect(path,context):
     root=path.parent.parent
     target=root/'transcripts'
@@ -360,50 +485,61 @@ def detect(path,context):
         files.append((file,total,info.duration))
         total+=info.duration
     registry,turns={},[]
-    for start in range(0,int(np.ceil(total)),60):
-        context.check_stop()
-        context.report(int(100*start/max(total,1)))
-        end=min(total,start+60)
-        if not any(s['start']<end and s['end']>start for s in transcript['segments']):
-            continue
-        if len(registry)>30:
-            raise ValueError('More than 30 reference voices require manual grouping')
-        parts=[{'text':'Audio diarization only. Identify anonymous voices, never real people. '
-            'Use existing SPEAKER IDs by comparing the labelled reference clips. New distinct voices use NEW_1 etc. '
-            'For each new voice, classify gender (female, male, unknown) and approximate ageGroup '
-            '(child for under 10 years old, young for teen/young adult, adult for middle-aged, senior for elderly, unknown) '
-            'using audible vocal pitch/timbre and optional video frames. '
-            'Voice descriptions must cover audible pitch, timbre, pace and accent only. Do not infer sensitive traits. '
-            'UNKNOWN or uncertain=true if ambiguous. Return turns ONLY for the final MAIN clip. '
-            'start/end are seconds relative to MAIN. Preserve overlapping turns for simultaneous speech. '
-            'Do not force a match based on text, emotion or a character name. Return all new voice descriptions. '
-            'Existing IDs: '+json.dumps(list(registry))}]
-        frames_manifest=root/'frames/manifest.json'
-        if frames_manifest.is_file():
-            frames_data=json.loads(frames_manifest.read_text(encoding='utf-8'))
-            win_frames=[f for f in frames_data.get('frames',[]) if any(start<=r['time']<=end for r in f.get('references',[]))][:8]
-            for frame in win_frames:
-                img=(root/frame['file']).resolve()
-                if img.is_file() and img.is_relative_to((root/'frames').resolve()) and img.stat().st_size<=settings.frame_max_bytes:
-                    ref_times=[r['time'] for r in frame.get('references',[]) if start<=r['time']<=end]
-                    if ref_times:
-                        parts.append({'text':f'FRAME {ref_times[0]-start:.1f}s'})
-                    parts.append({'inlineData':{'mimeType':'image/jpeg','data':base64.b64encode(img.read_bytes()).decode()}})
-        seconds=end-start
-        for identity,voice in registry.items():
-            ref=voice['reference']
-            clip=read_clip(files,ref['start'],ref['end'])
-            parts.extend([{'text':'REFERENCE '+identity},audio_part(clip)])
-            seconds+=len(clip)/16000
-        parts.extend([{'text':'MAIN clip'},audio_part(read_clip(files,start,end))])
-        payload={'contents':[{'role':'user','parts':parts}], 'generationConfig':{
-            'temperature':0,'responseMimeType':'application/json','responseJsonSchema':response_schema(Diarization)}}
-        response=context.generate(root,settings.gemini_analysis_model,payload,audio_seconds=seconds)
-        candidate=response.get('candidates',[{}])[0]
-        if candidate.get('finishReason')!='STOP':
-            raise ValueError('Incomplete speaker response')
-        text=''.join(p.get('text','') for p in candidate.get('content',{}).get('parts',[]) if not p.get('thought'))
-        integrate(Diarization.model_validate_json(text),registry,turns,start,end-start)
+    method='gemini_reference_audio'
+    py_res = _diarize_with_pyannote(files)
+    if py_res is not None:
+        registry,turns = py_res
+        method='pyannote_multimodal'
+        context.report(70)
+    else:
+        for start in range(0,int(np.ceil(total)),60):
+            context.check_stop()
+            context.report(int(100*start/max(total,1)))
+            end=min(total,start+60)
+            if not any(s['start']<end and s['end']>start for s in transcript['segments']):
+                continue
+            if len(registry)>30:
+                raise ValueError('More than 30 reference voices require manual grouping')
+            parts=[{'text':'Audio diarization only. Identify anonymous voices, never real people. '
+                'Use existing SPEAKER IDs by comparing the labelled reference clips. New distinct voices use NEW_1 etc. '
+                'For each new voice, classify gender (female, male, unknown) and approximate ageGroup '
+                '(child for under 10 years old, young for teen/young adult, adult for middle-aged, senior for elderly, unknown) '
+                'using audible vocal pitch/timbre and optional video frames. '
+                'Voice descriptions must cover audible pitch, timbre, pace and accent only. Do not infer sensitive traits. '
+                'UNKNOWN or uncertain=true if ambiguous. Return turns ONLY for the final MAIN clip. '
+                'start/end are seconds relative to MAIN. Preserve overlapping turns for simultaneous speech. '
+                'Do not force a match based on text, emotion or a character name. Return all new voice descriptions. '
+                'Existing IDs (NEVER reuse an ID for a different gender or different voice; use NEW_1, NEW_2 instead): '
+                +json.dumps({k: f"{v.get('gender','unknown')}, {v.get('ageGroup','unknown')}" for k, v in registry.items()})}]
+            frames_manifest=root/'frames/manifest.json'
+            if frames_manifest.is_file():
+                frames_data=json.loads(frames_manifest.read_text(encoding='utf-8'))
+                win_frames=[f for f in frames_data.get('frames',[]) if any(start<=r['time']<=end for r in f.get('references',[]))][:8]
+                for frame in win_frames:
+                    img=(root/frame['file']).resolve()
+                    if img.is_file() and img.is_relative_to((root/'frames').resolve()) and img.stat().st_size<=settings.frame_max_bytes:
+                        ref_times=[r['time'] for r in frame.get('references',[]) if start<=r['time']<=end]
+                        if ref_times:
+                            parts.append({'text':f'FRAME {ref_times[0]-start:.1f}s'})
+                        parts.append({'inlineData':{'mimeType':'image/jpeg','data':base64.b64encode(img.read_bytes()).decode()}})
+            seconds=end-start
+            for identity,voice in registry.items():
+                ref=voice['reference']
+                clip=read_clip(files,ref['start'],ref['end'])
+                parts.extend([{'text':'REFERENCE '+identity},audio_part(clip)])
+                seconds+=len(clip)/16000
+            parts.extend([{'text':'MAIN clip'},audio_part(read_clip(files,start,end))])
+            payload={'contents':[{'role':'user','parts':parts}], 'generationConfig':{
+                'temperature':0,'responseMimeType':'application/json','responseJsonSchema':response_schema(Diarization)}}
+            response=context.generate(root,settings.gemini_analysis_model,payload,audio_seconds=seconds)
+            candidate=response.get('candidates',[{}])[0]
+            if candidate.get('finishReason')!='STOP':
+                raise ValueError('Incomplete speaker response')
+            text=''.join(p.get('text','') for p in candidate.get('content',{}).get('parts',[]) if not p.get('thought'))
+            prev_ids=set(registry)
+            prev_turn_count=len(turns)
+            integrate(Diarization.model_validate_json(text),registry,turns,start,end-start)
+            _split_mismatched_chunk_turns(files,registry,turns,prev_ids,prev_turn_count)
     refine_speakers_acoustically(files,registry,turns)
     verify_speakers_multimodal(path,root,files,registry,context)
     turns.sort(key=lambda t:(t['start'],t['end']))
@@ -424,10 +560,19 @@ def detect(path,context):
                 continue
             ov=max(0.0,min(t['end'],seg['end'])-max(t['start'],seg['start']))
             overlap_by_sid[sid]=overlap_by_sid.get(sid,0.0)+ov
+        if not overlap_by_sid and turns:
+            seg_mid=(seg['start']+seg['end'])/2.0
+            nearest=min(
+                (t for t in turns if t.get('speakerId')),
+                key=lambda t: min(abs(t['start']-seg_mid), abs(t['end']-seg_mid)),
+                default=None,
+            )
+            if nearest and min(abs(nearest['start']-seg_mid), abs(nearest['end']-seg_mid)) <= 1.2:
+                overlap_by_sid[nearest['speakerId']]=0.05
         seg['speakerIds']=sorted(overlap_by_sid,key=lambda s:(-overlap_by_sid[s],s))
-        seg['speakerUncertain']=not matching or any(t['uncertain'] or not t['speakerId'] for t in matching)
+        seg['speakerUncertain']=not overlap_by_sid or any(t['uncertain'] or not t['speakerId'] for t in matching)
     output=dict(speakers=list(registry.values()),turns=turns,overlaps=overlaps,segments=transcript['segments'],
-                manualReviewRequired=True,method='gemini_reference_audio')
+                manualReviewRequired=True,method=method)
     temp=target/'speakers.tmp'
     temp.write_text(json.dumps(output,ensure_ascii=False,indent=2),encoding='utf-8')
     temp.replace(target/'speakers.json')

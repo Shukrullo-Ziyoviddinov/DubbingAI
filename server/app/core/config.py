@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     r2_bucket_name: str = ""
     r2_endpoint_url: str = ""
     gemini_api_key: SecretStr = SecretStr("")
+    hf_token: SecretStr = SecretStr("")
     gemini_free_project_confirmed: bool = False
     gemini_min_interval_seconds: float = Field(2, ge=0, le=3600)
     gemini_translation_model: str = ""
