@@ -71,8 +71,10 @@ def integrate(result,registry,turns,offset,duration):
     mapping['UNKNOWN']=None
     # Validate the entire response before mutating the registry.
     for turn in result.turns:
-        if turn.end<=turn.start or turn.end>duration+.1 or turn.label not in declared:
+        if turn.end<=turn.start or turn.end>duration+2.0 or turn.label not in declared:
             raise ValueError('Invalid speaker turn')
+        if turn.end>duration:
+            turn.end=duration
     for voice in result.voices:
         if voice.label not in registry and any(t.label==voice.label and not t.uncertain for t in result.turns):
             identity=f'SPEAKER_{len(registry)+1:02d}'
