@@ -149,7 +149,7 @@ def export_video(path: Path, context) -> dict:
     if selected_track is not None:
         orig_lang = next((t.get('language', 'und') for t in tracks if t.get('index') == selected_track), 'und')
 
-    keep_original = bool(context.doc.get('keepOriginalAudio', True)) and bool(tracks)
+    keep_original = bool(context.doc.get('keepOriginalAudio', False)) and bool(tracks)
     min_streams = 2 if keep_original else 1
 
     context.check_stop()

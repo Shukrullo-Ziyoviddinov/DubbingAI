@@ -2,6 +2,7 @@
 import base64
 import io
 import json
+from functools import lru_cache
 from math import gcd
 from typing import Literal
 
@@ -9,7 +10,7 @@ import numpy as np
 import soundfile as sf
 from scipy.signal import resample_poly
 from pydantic import BaseModel, Field, ConfigDict
-from app.core.config import settings
+from app.core.config import ROOT, settings
 from app.services.gemini_client import response_schema
 
 
@@ -81,8 +82,167 @@ def integrate(result,registry,turns,offset,duration):
                 gender=voice.gender,ageGroup=voice.ageGroup,
                 description=voice.description,reference=dict(start=offset+first.start,end=offset+min(first.end,first.start+3)))
     for turn in result.turns:
+        sid = None if turn.uncertain else mapping.get(turn.label)
         turns.append(dict(start=round(offset+turn.start,3),end=round(offset+min(duration,turn.end),3),
-                          speakerId=None if turn.uncertain else mapping.get(turn.label),uncertain=turn.uncertain))
+                          speakerId=sid,uncertain=turn.uncertain))
+        if sid and sid in registry:
+            cur_ref = registry[sid]['reference']
+            cur_len = float(cur_ref['end']) - float(cur_ref['start'])
+            new_len = min(4.0, float(turn.end) - float(turn.start))
+            if new_len > cur_len and cur_len < 3.0:
+                registry[sid]['reference'] = dict(
+                    start=offset + float(turn.start),
+                    end=offset + min(float(turn.end), float(turn.start) + 4.0),
+                )
+
+
+def _collect_speaker_audio(files, turns: list[dict], speaker_id: str, max_seconds: float = 10.0) -> np.ndarray:
+    spans = sorted(
+        (
+            (float(t['end']) - float(t['start']), float(t['start']), float(t['end']))
+            for t in turns
+            if t.get('speakerId') == speaker_id and not t.get('uncertain') and float(t.get('end', 0)) > float(t.get('start', 0))
+        ),
+        reverse=True,
+    )
+    chunks: list[np.ndarray] = []
+    collected = 0.0
+    for dur, start, end in spans:
+        if collected >= max_seconds:
+            break
+        take_end = min(end, start + (max_seconds - collected))
+        if take_end - start < 0.25:
+            continue
+        try:
+            clip = read_clip(files, start, take_end)
+            if len(clip) > 0:
+                chunks.append(clip)
+                collected += len(clip) / 16000.0
+        except Exception:
+            continue
+    return np.concatenate(chunks, axis=-1).astype(np.float32) if chunks else np.zeros(0, dtype=np.float32)
+
+
+def _estimate_f0_stats(samples: np.ndarray, sr: int = 16000) -> tuple[float | None, float | None, int]:
+    if len(samples) < int(0.5 * sr):
+        return None, None, 0
+    try:
+        import librosa
+
+        frame_length = 1024
+        hop_length = 256
+        rms = librosa.feature.rms(y=samples, frame_length=frame_length, hop_length=hop_length)[0]
+        if len(rms) == 0:
+            return None, None, 0
+        thresh = max(0.008, float(np.percentile(rms, 90)) * 0.22)
+        f0 = librosa.yin(samples, fmin=65.0, fmax=400.0, sr=sr, frame_length=frame_length, hop_length=hop_length)
+        n = min(len(rms), len(f0))
+        voiced = f0[:n][(rms[:n] > thresh) & (f0[:n] >= 70.0) & (f0[:n] <= 360.0)]
+        if len(voiced) < 10:
+            return None, None, int(len(voiced))
+        return float(np.median(voiced)), float(np.percentile(voiced, 25)), int(len(voiced))
+    except Exception:
+        return None, None, 0
+
+
+@lru_cache(maxsize=1)
+def _campplus_session():
+    model_path = (ROOT / settings.navoiy_base_model_dir / 'campplus.onnx').resolve()
+    if not model_path.is_file():
+        return None
+    try:
+        import onnxruntime as ort
+
+        opts = ort.SessionOptions()
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        opts.intra_op_num_threads = 1
+        return ort.InferenceSession(str(model_path), sess_options=opts, providers=['CPUExecutionProvider'])
+    except Exception:
+        return None
+
+
+def _extract_speaker_embedding(samples: np.ndarray, sr: int = 16000) -> np.ndarray | None:
+    if len(samples) < int(0.8 * sr):
+        return None
+    session = _campplus_session()
+    if session is None:
+        return None
+    try:
+        import torch
+        import torchaudio.compliance.kaldi as kaldi
+
+        wav = torch.from_numpy(np.asarray(samples[:sr * 10], dtype=np.float32)).unsqueeze(0)
+        feat = kaldi.fbank(wav, num_mel_bins=80, dither=0.0, sample_frequency=float(sr))
+        feat = feat - feat.mean(dim=0, keepdim=True)
+        inp_name = session.get_inputs()[0].name
+        emb = np.asarray(session.run(None, {inp_name: feat.unsqueeze(0).numpy()})[0], dtype=np.float32).flatten()
+        norm = float(np.linalg.norm(emb))
+        return (emb / norm) if norm > 1e-8 else None
+    except Exception:
+        return None
+
+
+def refine_speakers_acoustically(files, registry: dict[str, dict], turns: list[dict]) -> None:
+    """Verify speaker genders via vocal F0 and merge duplicate cross-chunk speakers via CAMPPlus embeddings."""
+    if not registry or not files:
+        return
+    audios: dict[str, np.ndarray] = {}
+    for sid, info in list(registry.items()):
+        audio = _collect_speaker_audio(files, turns, sid)
+        audios[sid] = audio
+        med_f0, p25_f0, voiced_cnt = _estimate_f0_stats(audio)
+        if med_f0 is not None and voiced_cnt >= 12 and info.get('ageGroup') != 'child':
+            if med_f0 < 150.0:
+                info['gender'] = 'male'
+            elif med_f0 > 185.0 and (p25_f0 or 0.0) > 160.0:
+                info['gender'] = 'female'
+
+    embeddings: dict[str, np.ndarray] = {}
+    for sid, audio in audios.items():
+        emb = _extract_speaker_embedding(audio)
+        if emb is not None:
+            embeddings[sid] = emb
+
+    if len(embeddings) < 2:
+        return
+
+    ordered_ids = list(registry.keys())
+    remap: dict[str, str] = {}
+    kept_ids: list[str] = []
+    for sid in ordered_ids:
+        emb = embeddings.get(sid)
+        if emb is None:
+            kept_ids.append(sid)
+            continue
+        best_target = None
+        best_sim = 0.0
+        g_b = registry[sid].get('gender', 'unknown')
+        age_b = registry[sid].get('ageGroup', 'unknown')
+        for target_id in kept_ids:
+            t_emb = embeddings.get(target_id)
+            if t_emb is None:
+                continue
+            g_a = registry[target_id].get('gender', 'unknown')
+            age_a = registry[target_id].get('ageGroup', 'unknown')
+            if g_a in ('male', 'female') and g_b in ('male', 'female') and g_a != g_b:
+                continue
+            if (age_a == 'child') != (age_b == 'child'):
+                continue
+            sim = float(np.dot(emb, t_emb))
+            if sim > best_sim:
+                best_sim = sim
+                best_target = target_id
+        if best_target and best_sim >= 0.70:
+            remap[sid] = best_target
+        else:
+            kept_ids.append(sid)
+
+    if remap:
+        for t in turns:
+            if t.get('speakerId') in remap:
+                t['speakerId'] = remap[t['speakerId']]
+        for dup_id in remap:
+            registry.pop(dup_id, None)
 
 
 def detect(path,context):
@@ -146,6 +306,7 @@ def detect(path,context):
             raise ValueError('Incomplete speaker response')
         text=''.join(p.get('text','') for p in candidate.get('content',{}).get('parts',[]) if not p.get('thought'))
         integrate(Diarization.model_validate_json(text),registry,turns,start,end-start)
+    refine_speakers_acoustically(files,registry,turns)
     turns.sort(key=lambda t:(t['start'],t['end']))
     overlaps=[]
     for i,turn in enumerate(turns):

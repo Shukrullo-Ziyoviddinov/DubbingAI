@@ -48,7 +48,7 @@ class Job(JobInput):
     mix: dict | None = None
     qc: dict | None = None
     export: dict | None = None
-    keepOriginalAudio: bool = True
+    keepOriginalAudio: bool = False
     voiceAssignments: dict = Field(default_factory=dict)
     voiceRevision: int = 0
     jobId: str
