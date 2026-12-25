@@ -103,7 +103,9 @@ a:focus-visible,button:focus-visible{outline:3px solid #48a88d;outline-offset:3p
 .bar-admin{width:auto;display:inline-flex;align-items:center;gap:7px;padding:8px 14px;margin:0;border-radius:999px;border:1px solid #d8e2e6;background:#fff;color:#213c45;font-size:13px;font-weight:600}
 .bar-admin:hover{background:#f2f8f5;border-color:#83b8a8;color:#08675f}
 .bar-admin.active{background:#08675f;border-color:#08675f;color:#fff}
-.bar-admin svg{width:16px;height:16px}
+.bar-admin svg,.bar-stop svg{width:16px;height:16px}
+.bar-stop{width:auto;display:inline-flex;align-items:center;gap:7px;padding:8px 14px;margin:0;border-radius:999px;border:1px solid #e6c7c2;background:#fff;color:#a33226;font-size:13px;font-weight:600}
+.bar-stop:hover:enabled{background:#fff2ef;border-color:#d4867c;color:#8e251a}
 .mode-menu{position:relative}
 .mode-dropdown{position:absolute;right:0;top:calc(100% + 6px);min-width:140px;background:#fff;border:1px solid #dce7e2;border-radius:12px;padding:5px;box-shadow:0 12px 28px #173c2d20;display:grid;gap:2px;z-index:50}
 .mode-dropdown button{width:100%;margin:0;padding:9px 12px;border:0;border-radius:8px;background:transparent;color:#213c45;font-size:13px;font-weight:500;text-align:left}

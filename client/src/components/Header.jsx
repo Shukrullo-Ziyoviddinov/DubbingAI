@@ -1,7 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
+import { api } from '../services/api'
 
 export default function Header({health, access, page, onSelectMode}) {
   const [open, setOpen] = useState(false)
+  const [stopping, setStopping] = useState(false)
+  const [stopped, setStopped] = useState(false)
+  const isStopped = stopped
   const ref = useRef(null)
   const initial = access?.name ? access.name.trim().charAt(0).toUpperCase() : ''
   const isAdminPage = page === 'admin'
@@ -14,8 +18,25 @@ export default function Header({health, access, page, onSelectMode}) {
     return () => document.removeEventListener('mousedown', onDocClick)
   }, [])
 
+  async function stopServer() {
+    if (stopping || isStopped) return
+    if (!window.confirm('Serverni to‘xtatasizmi? Davom etayotgan dublaj bo‘lsa to‘xtaydi.')) return
+    setStopping(true)
+    try {
+      await api('system/shutdown', 'POST', undefined, 5000)
+      setStopped(true)
+    } catch {
+      // Server may close before response completes
+      setStopped(true)
+    } finally {
+      setStopping(false)
+    }
+  }
+
   return <header><div className="bar">
-    <small className={health ? 'online' : ''}>{health === null ? 'Tekshirilmoqda' : health ? 'Server ulangan' : 'Server ulanmagan'}</small>
+    <small className={health && !isStopped ? 'online' : ''}>
+      {isStopped ? 'Server to‘xtatildi' : health === null ? 'Tekshirilmoqda' : health ? 'Server ulangan' : 'Server ulanmagan'}
+    </small>
     {access?.status === 'approved' && access?.name && (
       <div className="user-chip" title={access.deviceId || ''}>
         <span className="user-avatar" aria-hidden="true">{initial}</span>
@@ -39,5 +60,13 @@ export default function Header({health, access, page, onSelectMode}) {
         </div>
       )}
     </div>
+    {health && !isStopped && (
+      <button type="button" className="bar-stop" disabled={stopping} onClick={stopServer} title="Backend serverni to‘liq o‘chirish">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M12 2v10"/><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/>
+        </svg>
+        <span>{stopping ? 'O‘chirilmoqda...' : 'Serverni to‘xtatish'}</span>
+      </button>
+    )}
   </div></header>
 }
