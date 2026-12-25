@@ -189,6 +189,13 @@ def build_tts_payload(
 
 def _resolve_voice(segment: dict, assignments: dict, default_model: str) -> tuple[str, str, str]:
     speaker_ids = segment.get('speakerIds') or []
+    override = segment.get('voiceOverride')
+    first_sid = next((sid for sid in speaker_ids if sid in assignments), None) or (
+        'UNKNOWN' if 'UNKNOWN' in assignments else next(iter(assignments), 'UNKNOWN')
+    )
+    if override:
+        entry = assignments.get(first_sid) or {}
+        return first_sid, str(override), entry.get('model') or default_model
     for sid in speaker_ids:
         if sid in assignments:
             entry = assignments[sid]

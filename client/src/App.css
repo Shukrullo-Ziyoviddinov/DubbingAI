@@ -61,6 +61,7 @@ progress{width:100%;height:10px;accent-color:#08675f;margin-top:14px}
 .workspace main>p{margin-top:10px;font-size:14px}
 .workspace .grid{grid-template-columns:minmax(0,1fr) minmax(300px,370px);gap:24px;margin-top:28px}
 .workspace section,.workspace aside:not(.sidebar){border-radius:16px;box-shadow:0 3px 14px #17344a03}
+.workspace aside:not(.sidebar){position:sticky;top:24px}
 .workspace .drop{padding:54px 16px}
 .workspace .coming-soon{margin-top:30px;padding:48px;max-width:720px}
 .coming-soon h2{margin:20px 0 10px}
@@ -69,7 +70,7 @@ progress{width:100%;height:10px;accent-color:#08675f;margin-top:14px}
 .feature-tag{display:inline-block;background:#e9f5f0;color:#08675f;padding:5px 10px;border-radius:6px;font-size:12px;font-weight:600}
 a:focus-visible,button:focus-visible{outline:3px solid #48a88d;outline-offset:3px}
 @media(min-width:1700px){.workspace .grid{grid-template-columns:minmax(0,1fr) 410px}}
-@media(max-width:1100px){.sidebar{width:220px;padding:0 12px}.workspace{margin-left:220px}.workspace .bar{padding:0 24px}.workspace main{padding:28px 24px}.workspace .grid{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:1100px){.sidebar{width:220px;padding:0 12px}.workspace{margin-left:220px}.workspace .bar{padding:0 24px}.workspace main{padding:28px 24px}.workspace .grid{grid-template-columns:minmax(0,1fr)}.workspace aside:not(.sidebar){position:static}}
 @media(max-width:640px){.sidebar{position:sticky;top:0;width:100%;height:auto;padding:0 14px;border-right:0;border-bottom:1px solid #dfe7e8}.brand{height:62px;border:0;font-size:19px}.brand .logo{width:32px;height:32px}.nav-caption,.sidebar-footer,.nav-description{display:none}.sidebar nav{grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;padding-bottom:12px}.nav-item{padding:10px 5px;gap:6px;justify-content:center;border-radius:9px}.nav-item b{font-size:11px}.nav-item svg{width:17px;height:17px}.workspace{margin-left:0}.workspace .bar{height:50px;padding:0 18px}.workspace main{padding:24px 16px}.workspace h1{font-size:29px}.workspace .drop{padding:36px 12px}.workspace .coming-soon{padding:28px}.workspace-name{font-size:11px}}
 .workspace .bar{justify-content:flex-end}
 .workspace main>.grid{margin-top:0}.workspace main>.coming-soon{margin:0 auto}

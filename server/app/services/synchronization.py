@@ -353,7 +353,7 @@ def align_speech(path: Path, context) -> dict:
         regenerated = False
         used_text = seg['text']
 
-        if tts_duration > slot_duration * 1.45:
+        if tts_duration > slot_duration * 1.45 and (tts_duration - slot_duration) >= 0.8:
             try:
                 src_wav, tts_duration, used_text, regenerated = _condense_and_resynthesize(
                     root, context, seg, emotions_by_id.get(seg_id), tts_item, slot_duration, glossary

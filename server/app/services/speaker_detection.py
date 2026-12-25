@@ -211,7 +211,7 @@ def refine_speakers_acoustically(files, registry: dict[str, dict], turns: list[d
         audios[sid] = audio
         med_f0, p25_f0, voiced_cnt = _estimate_f0_stats(audio)
         if med_f0 is not None and voiced_cnt >= 15 and info.get('ageGroup') != 'child':
-            if med_f0 < 142.0:
+            if med_f0 < 152.0:
                 info['gender'] = 'male'
             elif med_f0 > 195.0 and (p25_f0 or 0.0) > 170.0:
                 info['gender'] = 'female'
@@ -385,7 +385,7 @@ def _split_mismatched_chunk_turns(
         if med_f0 is None or voiced_cnt < 15:
             continue
         actual_gender = None
-        if med_f0 < 142.0:
+        if med_f0 < 152.0:
             actual_gender = 'male'
         elif med_f0 > 195.0 and (p25_f0 or 0.0) > 170.0:
             actual_gender = 'female'
@@ -511,7 +511,7 @@ def detect(path,context):
                 med_f0, p25_f0, vc = _estimate_f0_stats(clip)
                 if med_f0 is None or vc < 12:
                     continue
-                if med_f0 < 142.0:
+                if med_f0 < 152.0:
                     male_turns.append(t)
                 elif med_f0 > 195.0 and (p25_f0 or 0.0) > 170.0:
                     female_turns.append(t)

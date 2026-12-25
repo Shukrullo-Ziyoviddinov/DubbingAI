@@ -1,8 +1,10 @@
 """Bounded stereo inference. Multichannel sources retain their original WAVs."""
+import threading
+from math import gcd
 import numpy as np
 import soundfile as sf
 from scipy.signal import resample_poly
-from math import gcd
+from app.services.frame_extractor import precompute_scenes
 from app.services.separator_runtime import load_separator, device_info
 
 
@@ -14,6 +16,8 @@ def separate(path, context):
     target = root / 'stems'
     if target.resolve() != target or target.is_junction():
         raise ValueError('Invalid workspace')
+    scene_thread = threading.Thread(target=precompute_scenes, args=(path, root), daemon=True)
+    scene_thread.start()
     outputs = []
     for i, part in enumerate(original['parts']):
         source = root / 'audio' / 'original' / part['file']
@@ -22,9 +26,9 @@ def separate(path, context):
             writers = [sf.SoundFile(target / name, 'w', samplerate=rate,
                                    channels=2, subtype='FLOAT') for name in names]
             try:
-                # Five seconds of context on both sides avoids hard inference boundaries.
+                # Two seconds of context on both sides avoids boundary artifacts while staying fast.
                 hop = audio.samplerate * 30
-                margin = audio.samplerate * 5
+                margin = audio.samplerate * 2
                 for start in range(0, audio.frames, hop):
                     context.check_stop()
                     context.report(int(100 * (i + start/audio.frames) / len(original['parts'])))
@@ -52,5 +56,6 @@ def separate(path, context):
                 for writer in writers:
                     writer.close()
         outputs.append(dict(dialogue=names[0], background=names[1]))
+    scene_thread.join(timeout=30)
     return dict(parts=outputs, sampleRate=rate, channels=2, device=device_info(),
                 strategy='stereo_downmix', listeningReviewRequired=True)

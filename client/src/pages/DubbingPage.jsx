@@ -42,6 +42,7 @@ export default function DubbingPage() {
   const [voiceCatalog, setVoiceCatalog] = useState([])
   const [voiceBusy, setVoiceBusy] = useState(false)
   const [voiceChanged, setVoiceChanged] = useState(false)
+  const [dialogueLines, setDialogueLines] = useState([])
   const activeProvider = job?.ttsProvider ?? ttsProvider
   useEffect(() => {
     let mounted = true
@@ -51,20 +52,32 @@ export default function DubbingPage() {
     return () => { mounted = false }
   }, [activeProvider])
 
-  async function changeSpeakerVoice(speakerId, voice) {
+  useEffect(() => {
+    if (!job?.jobId || !job?.translation || job?.purgeAt) return
+    let mounted = true
+    api(`jobs/${job.jobId}/dialogue`).then(res => {
+      if (mounted) setDialogueLines(res.segments || [])
+    }).catch(() => {})
+    return () => { mounted = false }
+  }, [job?.jobId, job?.translation, job?.purgeAt])
+
+  async function updateDialogueLine(segId, patch) {
     if (!job || voiceBusy) return
     setVoiceBusy(true)
     try {
-      await api('jobs/' + job.jobId + '/voices/' + encodeURIComponent(speakerId), 'PATCH', {
-        voice,
-        revision: job.voiceRevision ?? 0,
-      })
+      const updated = await api(`jobs/${job.jobId}/dialogue/${encodeURIComponent(segId)}`, 'PATCH', patch)
+      setDialogueLines(prev => prev.map(s => (s.id === segId ? updated : s)))
       setVoiceChanged(true)
     } catch {
-      // Errors are surfaced on retry or next status poll
+      // ignore transient error
     } finally {
       setVoiceBusy(false)
     }
+  }
+
+  const fmtTime = sec => {
+    const s = Math.max(0, Math.floor(sec || 0))
+    return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`
   }
   const tracks = job?.video?.tracks ?? []
   const track = (selection?.id === job?.jobId ? selection?.index : null) ??
@@ -156,18 +169,43 @@ export default function DubbingPage() {
             canStart && <button disabled={busy || !ready} onClick={()=>action(track == null ? 'start' : 'start?track='+track)}>
               {job.status === 'failed' || job.status === 'cancelled' ? 'Qayta urinish' : 'Dublaj qilish'}
             </button>}
-          {done && job.voiceAssignments && Object.keys(job.voiceAssignments).length > 0 && voiceCatalog.length > 0 && (
-            <div className="track">
-              {Object.entries(job.voiceAssignments).map(([spId, info]) => (
-                <Dropdown
-                  key={spId}
-                  label={`${spId} (${info.gender === 'female' ? 'Ayol' : info.gender === 'male' ? 'Erkak' : 'Noma’lum'})`}
-                  disabled={busy || active || voiceBusy}
-                  value={info.voice}
-                  onChange={v => changeSpeakerVoice(spId, v)}
-                  options={voiceCatalog.map(v => ({value: v.name, label: `${v.name === 'navoiy_clone' ? v.style : v.name + ' · ' + v.style}`}))}
-                />
-              ))}
+          {done && dialogueLines.length > 0 && !job?.purgeAt && (
+            <div className="track" style={{marginTop:12}}>
+              <b style={{display:'block', marginBottom:8}}>Dialoglar ({dialogueLines.length} ta gap)</b>
+              <div style={{maxHeight:320, overflowY:'auto', display:'grid', gap:8, paddingRight:4}}>
+                {dialogueLines.map(seg => (
+                  <div key={seg.id} style={{border:'1px solid #e2e8f0', borderRadius:10, padding:8, display:'grid', gap:6, background:'#fff'}}>
+                    <div style={{display:'flex', justifyContent:'space-between', alignItems:'center', gap:8, fontSize:12, color:'#475569'}}>
+                      <span>{fmtTime(seg.start)} – {fmtTime(seg.end)}</span>
+                      <select
+                        disabled={busy || active || voiceBusy}
+                        value={seg.voice}
+                        onChange={e => updateDialogueLine(seg.id, {voice: e.target.value})}
+                        style={{width:'auto', maxWidth:210, padding:'4px 8px', margin:0, fontSize:12}}
+                      >
+                        {voiceCatalog.map(v => (
+                          <option key={v.name} value={v.name}>{v.style}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <input
+                      type="text"
+                      disabled={busy || active || voiceBusy}
+                      defaultValue={seg.text}
+                      onBlur={e => {
+                        const next = e.target.value.trim()
+                        if (next && next !== seg.text) updateDialogueLine(seg.id, {text: next})
+                      }}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter') {
+                          e.currentTarget.blur()
+                        }
+                      }}
+                      style={{margin:0, padding:'6px 8px', fontSize:13}}
+                    />
+                  </div>
+                ))}
+              </div>
             </div>
           )}
           {done && (job.status === 'failed' || voiceChanged) && job.translation && <button className="remove" disabled={busy || !ready || voiceBusy} onClick={()=>{setVoiceChanged(false);action('tts/retry')}}>

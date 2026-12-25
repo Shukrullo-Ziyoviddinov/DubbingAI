@@ -39,19 +39,11 @@ def candidates(scenes,segments,limit):
     return sorted(selected,key=lambda c:c['time']),len(chosen)
 
 
-def extract_frames(path,context):
+def detect_scenes(path, check_stop=None, report=None) -> dict:
     import cv2
     from scenedetect import ContentDetector, FrameTimecode
-    root=path.parent.parent
-    directory=root/'frames'
-    directory.mkdir(exist_ok=True)
-    if directory.resolve()!=directory or directory.is_junction():
-        raise ValueError('Invalid frame directory')
-    transcript=json.loads((root/'transcripts/transcript.json').read_text(encoding='utf-8'))
+
     capture=cv2.VideoCapture(str(path))
-    output=directory/('images-'+uuid4().hex)
-    output.mkdir()
-    committed=False
     try:
         fps=capture.get(cv2.CAP_PROP_FPS)
         total=int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -62,7 +54,8 @@ def extract_frames(path,context):
         cuts=[0]
         count=0
         while True:
-            context.check_stop()
+            if check_stop:
+                check_stop()
             ok,frame=capture.read()
             if not ok:
                 break
@@ -70,13 +63,62 @@ def extract_frames(path,context):
             small=cv2.resize(frame,(320,max(1,round(height*320/width))))
             cuts.extend(c.frame_num for c in detector.process_frame(FrameTimecode(count,fps),small))
             count+=1
-            if count%max(1,int(fps))==0:
-                context.report(min(69,int(70*count/total)))
+            if report and count%max(1,int(fps))==0:
+                report(min(69,int(70*count/total)))
         cuts.extend(c.frame_num for c in detector.post_process(FrameTimecode(count,fps)))
         if count < total-2:
             raise ValueError('Video decoding stopped early')
         cuts=sorted(set([c for c in cuts if 0<=c<count]+[count]))
         scenes=[(a/fps,b/fps) for a,b in zip(cuts,cuts[1:])]
+        return {'count': count, 'fps': fps, 'duration': duration, 'scenes': scenes}
+    finally:
+        capture.release()
+
+
+def precompute_scenes(path, root) -> None:
+    """Precompute scene cuts in parallel with audio separation to save ~2 minutes."""
+    try:
+        directory = root / 'frames'
+        directory.mkdir(exist_ok=True)
+        target = directory / 'scenes.json'
+        if target.is_file():
+            return
+        data = detect_scenes(path)
+        tmp = directory / f'scenes.{uuid4().hex}.tmp'
+        tmp.write_text(json.dumps(data), encoding='utf-8')
+        tmp.replace(target)
+    except Exception:
+        return
+
+
+def extract_frames(path,context):
+    import cv2
+    root=path.parent.parent
+    directory=root/'frames'
+    directory.mkdir(exist_ok=True)
+    if directory.resolve()!=directory or directory.is_junction():
+        raise ValueError('Invalid frame directory')
+    transcript=json.loads((root/'transcripts/transcript.json').read_text(encoding='utf-8'))
+    scenes_cache=directory/'scenes.json'
+    if scenes_cache.is_file():
+        cached=json.loads(scenes_cache.read_text(encoding='utf-8'))
+        count=int(cached['count'])
+        fps=float(cached['fps'])
+        duration=float(cached['duration'])
+        scenes=[tuple(s) for s in cached['scenes']]
+    else:
+        computed=detect_scenes(path,check_stop=context.check_stop,report=context.report)
+        count=computed['count']
+        fps=computed['fps']
+        duration=computed['duration']
+        scenes=computed['scenes']
+    capture=cv2.VideoCapture(str(path))
+    output=directory/('images-'+uuid4().hex)
+    output.mkdir()
+    committed=False
+    try:
+        if not capture.isOpened():
+            raise ValueError('Video cannot be decoded')
         selected,available=candidates(scenes,transcript['segments'],settings.max_analysis_frames)
         saved=[]
         for index,item in enumerate(selected):

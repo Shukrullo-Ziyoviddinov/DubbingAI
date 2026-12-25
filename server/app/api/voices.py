@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, UTC
 from pathlib import Path
 from uuid import UUID
@@ -199,3 +200,86 @@ def get_sample(voice:str,request:Request,doc=Depends(existing)):
     if path.resolve()!=path or not path.is_file():
         raise HTTPException(404,'Ovoz namunasi hali tayyor emas')
     return FileResponse(path,media_type='audio/wav')
+
+
+class DialogueEdit(BaseModel):
+    text: str | None = None
+    voice: str | None = None
+
+
+@router.get('/jobs/{job_id}/dialogue')
+def get_dialogue(request: Request, doc=Depends(existing)):
+    if doc.get('purgeAt') is not None:
+        raise HTTPException(410, 'Vaqtinchalik fayllar tozalangan')
+    root = request.app.state.store.path(doc['jobId'])
+    dl_path = root / 'translated' / 'dialogue_uz.json'
+    if dl_path.resolve() != dl_path or not dl_path.is_file():
+        return dict(segments=[])
+    data = json.loads(dl_path.read_text(encoding='utf-8'))
+    assignments = doc.get('voiceAssignments') or {}
+    items = []
+    for seg in data.get('segments', []):
+        sp_ids = seg.get('speakerIds') or []
+        sid = sp_ids[0] if sp_ids else 'UNKNOWN'
+        assigned_voice = (assignments.get(sid) or {}).get('voice', '')
+        items.append(
+            dict(
+                id=seg.get('id'),
+                start=float(seg.get('start', 0.0)),
+                end=float(seg.get('end', 0.0)),
+                text=seg.get('text', ''),
+                speakerId=sid,
+                voice=seg.get('voiceOverride') or assigned_voice,
+            )
+        )
+    return dict(segments=items)
+
+
+@router.patch('/jobs/{job_id}/dialogue/{segment_id}')
+def edit_dialogue_segment(segment_id: str, body: DialogueEdit, request: Request, doc=Depends(existing)):
+    if doc.get('purgeAt') is not None:
+        raise HTTPException(410, 'Vaqtinchalik fayllar tozalangan')
+    if doc['status'] not in ('ready', 'failed', 'cancelled', 'completed'):
+        raise HTTPException(409, 'Avval faol jarayonni to‘xtating')
+    root = request.app.state.store.path(doc['jobId'])
+    dl_path = root / 'translated' / 'dialogue_uz.json'
+    if dl_path.resolve() != dl_path or not dl_path.is_file():
+        raise HTTPException(404, 'Tarjima fayli topilmadi')
+
+    provider = doc.get('ttsProvider') or 'gemini'
+    if body.voice is not None:
+        if provider == 'navoiy':
+            if body.voice not in all_navoiy_voices():
+                raise HTTPException(422, 'Navoiy ovozi topilmadi')
+        elif body.voice not in VOICE_STYLES:
+            raise HTTPException(422, 'Ovoz topilmadi')
+
+    data = json.loads(dl_path.read_text(encoding='utf-8'))
+    target_seg = next((s for s in data.get('segments', []) if s.get('id') == segment_id), None)
+    if target_seg is None:
+        raise HTTPException(404, 'Dialog segmenti topilmadi')
+
+    if body.text is not None:
+        clean_text = body.text.strip()
+        if not clean_text:
+            raise HTTPException(422, 'Matn bo‘sh bo‘lmasligi kerak')
+        target_seg['text'] = clean_text
+        target_seg.pop('annotatedText', None)
+    if body.voice is not None:
+        target_seg['voiceOverride'] = body.voice
+
+    tmp = dl_path.with_suffix('.tmp')
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+    tmp.replace(dl_path)
+
+    sp_ids = target_seg.get('speakerIds') or []
+    sid = sp_ids[0] if sp_ids else 'UNKNOWN'
+    assigned_voice = ((doc.get('voiceAssignments') or {}).get(sid) or {}).get('voice', '')
+    return dict(
+        id=target_seg.get('id'),
+        start=float(target_seg.get('start', 0.0)),
+        end=float(target_seg.get('end', 0.0)),
+        text=target_seg.get('text', ''),
+        speakerId=sid,
+        voice=target_seg.get('voiceOverride') or assigned_voice,
+    )
