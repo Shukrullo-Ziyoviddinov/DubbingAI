@@ -27,7 +27,7 @@ def separate(path, context):
                                    channels=2, subtype='FLOAT') for name in names]
             try:
                 # Two seconds of context on both sides avoids boundary artifacts while staying fast.
-                hop = audio.samplerate * 30
+                hop = audio.samplerate * 60
                 margin = audio.samplerate * 2
                 for start in range(0, audio.frames, hop):
                     context.check_stop()

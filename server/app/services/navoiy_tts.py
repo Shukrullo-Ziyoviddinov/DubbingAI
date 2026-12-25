@@ -608,10 +608,10 @@ def build_navoiy_instruction(
     return base_instruct.strip() + '<|endofprompt|>'
 
 
-def _load_prompt_16k(ref_wav: Path):
+def _load_prompt_16k_cached(resolved_path: str, mtime_ns: int, size: int):
     import torch
 
-    data, sr = sf.read(str(ref_wav), dtype='float32')
+    data, sr = sf.read(resolved_path, dtype='float32')
     if data.ndim > 1:
         data = np.mean(data, axis=1)
     if sr != REF_SAMPLE_RATE:
@@ -621,6 +621,19 @@ def _load_prompt_16k(ref_wav: Path):
     if len(data) > max_samples:
         data = _trim_silence(data[:max_samples], REF_SAMPLE_RATE)
     return torch.from_numpy(np.asarray(data, dtype=np.float32)).unsqueeze(0)
+
+
+_load_prompt_16k_lru = None
+
+
+def _load_prompt_16k(ref_wav: Path):
+    global _load_prompt_16k_lru
+    if _load_prompt_16k_lru is None:
+        from functools import lru_cache
+        _load_prompt_16k_lru = lru_cache(maxsize=32)(_load_prompt_16k_cached)
+    resolved = ref_wav.resolve()
+    st = resolved.stat()
+    return _load_prompt_16k_lru(str(resolved), st.st_mtime_ns, st.st_size)
 
 
 def _synthesize_single_span(
@@ -685,6 +698,9 @@ def synthesize_navoiy_segment(
     spans = parse_navoiy_emotion_spans(text)
     if not spans:
         raise ValueError('Empty text for Navoiy TTS synthesis')
+    if len(spans) > 1 and not any(re.search(r'[.!?…]\s*$', sub) for sub, _ in spans[:-1]):
+        primary_emo = next((emo for _, emo in spans if emo), None)
+        spans = [(' '.join(sub for sub, _ in spans if sub).strip(), primary_emo)]
     if not ref_wav.is_file():
         raise ValueError(f'Missing speaker reference clip: {ref_wav}')
 

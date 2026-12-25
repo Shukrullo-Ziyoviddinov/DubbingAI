@@ -23,9 +23,12 @@ def load_separator():
         raise ValueError('Configure an approved BS-RoFormer model filename')
     cache = (ROOT / settings.model_dir).resolve()
     cache.mkdir(parents=True, exist_ok=True)
+    is_cuda = info['device'] == 'cuda'
     separator = Separator(model_file_dir=str(cache), use_soundfile=True,
-                          use_autocast=info['device'] == 'cuda',
-                          mdxc_params={'batch_size': 1, 'segment_size': 256,
+                          use_autocast=is_cuda,
+                          mdxc_params={'batch_size': 4 if is_cuda else 1,
+                                       'segment_size': 256,
+                                       'overlap': 2 if is_cuda else None,
                                        'override_model_segment_size': False})
     # Set the execution device before loading model weights.
     separator.torch_device = torch.device(info['device'])
