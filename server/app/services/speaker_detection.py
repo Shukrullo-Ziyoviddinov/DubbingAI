@@ -237,13 +237,16 @@ def refine_speakers_acoustically(files, registry: dict[str, dict], turns: list[d
         best_sim = 0.0
         g_b = registry[sid].get('gender', 'unknown')
         age_b = registry[sid].get('ageGroup', 'unknown')
+        if g_b not in ('male', 'female'):
+            kept_ids.append(sid)
+            continue
         for target_id in kept_ids:
             t_emb = embeddings.get(target_id)
             if t_emb is None:
                 continue
             g_a = registry[target_id].get('gender', 'unknown')
             age_a = registry[target_id].get('ageGroup', 'unknown')
-            if g_a in ('male', 'female') and g_b in ('male', 'female') and g_a != g_b:
+            if g_a not in ('male', 'female') or g_a != g_b:
                 continue
             if (age_a == 'child') != (age_b == 'child'):
                 continue
@@ -251,7 +254,7 @@ def refine_speakers_acoustically(files, registry: dict[str, dict], turns: list[d
             if sim > best_sim:
                 best_sim = sim
                 best_target = target_id
-        if best_target and best_sim >= 0.70:
+        if best_target and best_sim >= 0.72:
             remap[sid] = best_target
         else:
             kept_ids.append(sid)
@@ -417,6 +420,14 @@ def _load_pyannote_pipeline():
             pipe = Pipeline.from_pretrained('pyannote/speaker-diarization-3.1', local_files_only=True)
         device = torch.device('cuda' if settings.audio_device != 'cpu' and torch.cuda.is_available() else 'cpu')
         pipe.to(device)
+        try:
+            params = pipe.parameters(instantiated=True)
+            clustering = dict(params.get('clustering') or {})
+            clustering['threshold'] = 0.82
+            clustering['min_cluster_size'] = 4
+            pipe.instantiate({**params, 'clustering': clustering})
+        except Exception:
+            pass
         return pipe
     except Exception:
         return None
@@ -489,6 +500,38 @@ def detect(path,context):
     py_res = _diarize_with_pyannote(files)
     if py_res is not None:
         registry,turns = py_res
+        # Split any pyannote cluster that accidentally mixed clearly male (<142 Hz) and female (>195 Hz) turns.
+        for sid in list(registry.keys()):
+            sid_turns = [t for t in turns if t.get('speakerId') == sid and float(t['end']) - float(t['start']) >= 0.7]
+            if len(sid_turns) < 2:
+                continue
+            male_turns, female_turns = [], []
+            for t in sid_turns:
+                clip = read_clip(files, float(t['start']), min(float(t['end']), float(t['start']) + 5.0))
+                med_f0, p25_f0, vc = _estimate_f0_stats(clip)
+                if med_f0 is None or vc < 12:
+                    continue
+                if med_f0 < 142.0:
+                    male_turns.append(t)
+                elif med_f0 > 195.0 and (p25_f0 or 0.0) > 170.0:
+                    female_turns.append(t)
+            if male_turns and female_turns:
+                minority = female_turns if len(male_turns) >= len(female_turns) else male_turns
+                min_gender = 'female' if minority is female_turns else 'male'
+                maj_gender = 'male' if min_gender == 'female' else 'female'
+                registry[sid]['gender'] = maj_gender
+                new_id = f'SPEAKER_{len(registry) + 1:02d}'
+                longest = max(minority, key=lambda x: float(x['end']) - float(x['start']))
+                registry[new_id] = dict(
+                    id=new_id,
+                    name=f'Personaj {len(registry) + 1}',
+                    gender=min_gender,
+                    ageGroup='young',
+                    description=f'F0-separated {min_gender} voice',
+                    reference=dict(start=float(longest['start']), end=min(float(longest['end']), float(longest['start']) + 3.5)),
+                )
+                for t in minority:
+                    t['speakerId'] = new_id
         method='pyannote_multimodal'
         context.report(70)
     else:
