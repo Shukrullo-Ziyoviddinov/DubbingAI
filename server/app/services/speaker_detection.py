@@ -407,6 +407,41 @@ def _split_mismatched_chunk_turns(
                 t['speakerId'] = new_id
 
 
+def _merge_breath_groups(segments: list[dict], max_gap: float = 0.55, max_duration: float = 10.0) -> list[dict]:
+    """Merge consecutive short same-speaker cues into natural breath groups for smooth TTS prosody."""
+    if len(segments) <= 1:
+        return segments
+    merged: list[dict] = [dict(segments[0])]
+    for cur in segments[1:]:
+        prev = merged[-1]
+        prev_sids = prev.get('speakerIds') or []
+        cur_sids = cur.get('speakerIds') or []
+        gap = float(cur['start']) - float(prev['end'])
+        prev_dur = float(prev['end']) - float(prev['start'])
+        cur_dur = float(cur['end']) - float(cur['start'])
+        combined_dur = float(cur['end']) - float(prev['start'])
+        prev_text = str(prev.get('text') or '').strip()
+        cur_text = str(cur.get('text') or '').strip()
+        same_speaker = bool(prev_sids and cur_sids and prev_sids[0] == cur_sids[0])
+        same_lang = prev.get('language') == cur.get('language')
+        unfinished_clause = bool(prev_text and prev_text[-1] not in '.!?…')
+        if (
+            same_speaker
+            and same_lang
+            and 0.0 <= gap <= max_gap
+            and combined_dur <= max_duration
+            and len(prev_text) + len(cur_text) + 1 <= 220
+            and (unfinished_clause or prev_dur <= 2.4 or cur_dur <= 2.4)
+        ):
+            prev['end'] = cur['end']
+            prev['text'] = f'{prev_text} {cur_text}'.strip()
+            prev['uncertain'] = bool(prev.get('uncertain') or cur.get('uncertain'))
+            prev['speakerUncertain'] = bool(prev.get('speakerUncertain') or cur.get('speakerUncertain'))
+        else:
+            merged.append(dict(cur))
+    return merged
+
+
 @lru_cache(maxsize=1)
 def _load_pyannote_pipeline():
     try:
@@ -614,6 +649,7 @@ def detect(path,context):
                 overlap_by_sid[nearest['speakerId']]=0.05
         seg['speakerIds']=sorted(overlap_by_sid,key=lambda s:(-overlap_by_sid[s],s))
         seg['speakerUncertain']=not overlap_by_sid or any(t['uncertain'] or not t['speakerId'] for t in matching)
+    transcript['segments']=_merge_breath_groups(transcript['segments'])
     output=dict(speakers=list(registry.values()),turns=turns,overlaps=overlaps,segments=transcript['segments'],
                 manualReviewRequired=True,method=method)
     temp=target/'speakers.tmp'

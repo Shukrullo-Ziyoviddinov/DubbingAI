@@ -698,7 +698,9 @@ def synthesize_navoiy_segment(
     spans = parse_navoiy_emotion_spans(text)
     if not spans:
         raise ValueError('Empty text for Navoiy TTS synthesis')
-    if len(spans) > 1 and not any(re.search(r'[.!?…]\s*$', sub) for sub, _ in spans[:-1]):
+    distinct_emotions = {emo for _, emo in spans if emo}
+    has_sentence_break = any(re.search(r'[.!?…]\s*$', sub) for sub, _ in spans[:-1])
+    if len(spans) > 1 and (not has_sentence_break or len(distinct_emotions) <= 1):
         primary_emo = next((emo for _, emo in spans if emo), None)
         spans = [(' '.join(sub for sub, _ in spans if sub).strip(), primary_emo)]
     if not ref_wav.is_file():
