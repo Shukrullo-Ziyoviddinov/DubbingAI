@@ -187,6 +187,36 @@ def build_tts_payload(
     return payload, prompt_seed
 
 
+def resolve_voice_attributes(
+    voice: str,
+    assigned: dict | None,
+    provider: str = 'gemini',
+    is_override: bool = False,
+) -> tuple[str, str, float]:
+    """Return (gender, ageGroup, pitchShiftSemitones), honoring overridden voice metadata when set."""
+    assigned = assigned or {}
+    if is_override and voice:
+        if provider == 'navoiy':
+            from app.services.navoiy_tts import all_navoiy_voices
+
+            prof = all_navoiy_voices().get(voice) or {}
+            return (
+                prof.get('gender') or assigned.get('gender', 'unknown'),
+                prof.get('ageGroup') or assigned.get('ageGroup', 'unknown'),
+                float(prof.get('pitchShiftSemitones', 0.0)),
+            )
+        from app.services.voice_manager import VOICE_PROFILES
+
+        g_info = VOICE_PROFILES.get(voice)
+        if g_info:
+            return g_info[0], g_info[1], 0.0
+    return (
+        assigned.get('gender', 'unknown'),
+        assigned.get('ageGroup', 'unknown'),
+        float(assigned.get('pitchShiftSemitones', 0.0)),
+    )
+
+
 def _resolve_voice(segment: dict, assignments: dict, default_model: str) -> tuple[str, str, str]:
     speaker_ids = segment.get('speakerIds') or []
     override = segment.get('voiceOverride')
@@ -300,18 +330,19 @@ def synthesize(path: Path, context) -> dict:
             raise ValueError(f'Unsafe segment ID: {seg_id}')
         speaker_id, voice, model = _resolve_voice(seg, assignments, default_model)
         assigned = assignments.get(speaker_id) or {}
-        age_group = assigned.get('ageGroup', 'unknown')
-        gender = assigned.get('gender', 'unknown')
+        is_override = bool(seg.get('voiceOverride'))
         perf = emotions_by_id.get(seg_id)
 
         if provider == 'navoiy':
             model = 'navoiy-tts'
-            voice = assigned.get('voice') or 'navoiy_clone'
+            voice = voice or assigned.get('voice') or 'navoiy_clone'
+            gender, age_group, _ = resolve_voice_attributes(voice, assigned, provider='navoiy', is_override=is_override)
             ref_wav, ref_seed = resolve_navoiy_reference(voice, speaker_id, navoiy_refs)
             navoiy_text = (seg.get('annotatedText') or seg['text']).strip()
             instruction = build_navoiy_instruction(perf, gender=gender, age_group=age_group)
             key = _cache_key(model, f'{speaker_id}:{voice}:{ref_seed}', navoiy_text, instruction, {'provider': 'navoiy'}, provider='navoiy')
         else:
+            gender, age_group, _ = resolve_voice_attributes(voice, assigned, provider='gemini', is_override=is_override)
             payload, prompt = build_tts_payload(seg, perf, voice, model, age_group=age_group)
             gen_config = payload['generationConfig']
             key = _cache_key(model, voice, seg['text'].strip(), prompt, gen_config, provider='gemini')

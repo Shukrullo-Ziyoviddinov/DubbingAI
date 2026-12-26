@@ -44,11 +44,11 @@ def download_file(
         url = store.download_url(doc['jobId'], filename)
         if mode == 'url':
             return dict(url=url, expiresIn=600, filename=filename)
-        return RedirectResponse(url=url, status_code=307)
+        return RedirectResponse(url=url, status_code=307, headers={'Cache-Control': 'no-store'})
     path = store.path(doc['jobId']) / rel
     if path.resolve() != path or not path.is_file():
         raise HTTPException(404, 'Eksport fayli hali tayyor emas')
-    return FileResponse(path, media_type=media_type, filename=filename)
+    return FileResponse(path, media_type=media_type, filename=filename, headers={'Cache-Control': 'no-store'})
 
 
 @router.post('/{job_id}/download/confirm')

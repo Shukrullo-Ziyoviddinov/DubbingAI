@@ -228,13 +228,17 @@ def _condense_and_resynthesize(
     if condensed.segmentId != seg_id or not condensed.shortText.strip():
         raise ValueError('Invalid condensed segment ID or empty text')
 
+    from app.services.tts import resolve_voice_attributes
+
     updated_seg = {**seg, 'text': condensed.shortText.strip()}
     speaker_id = tts_item.get('speakerId', 'UNKNOWN')
     assigned = (context.doc.get('voiceAssignments') or {}).get(speaker_id) or {}
-    age_group = assigned.get('ageGroup', 'unknown')
-    gender = assigned.get('gender', 'unknown')
     provider = context.doc.get('ttsProvider') or settings.tts_provider
-    if provider == 'navoiy' or model_tts == 'navoiy-tts':
+    eff_provider = 'navoiy' if (provider == 'navoiy' or model_tts == 'navoiy-tts') else 'gemini'
+    gender, age_group, _ = resolve_voice_attributes(
+        voice, assigned, provider=eff_provider, is_override=bool(seg.get('voiceOverride'))
+    )
+    if eff_provider == 'navoiy':
         from app.services.navoiy_tts import extract_speaker_references, resolve_navoiy_reference, synthesize_navoiy_segment
 
         refs = extract_speaker_references(root)
@@ -353,7 +357,7 @@ def align_speech(path: Path, context) -> dict:
         regenerated = False
         used_text = seg['text']
 
-        if tts_duration > slot_duration * 1.45 and (tts_duration - slot_duration) >= 0.8:
+        if not seg.get('manualEdited') and tts_duration > slot_duration * 1.45 and (tts_duration - slot_duration) >= 0.8:
             try:
                 src_wav, tts_duration, used_text, regenerated = _condense_and_resynthesize(
                     root, context, seg, emotions_by_id.get(seg_id), tts_item, slot_duration, glossary
@@ -377,7 +381,13 @@ def align_speech(path: Path, context) -> dict:
         elif ratio < 0.72:
             tempo = max(ratio, MIN_NATURAL_TEMPO)
 
-        pitch_semitones = float(((context.doc.get('voiceAssignments') or {}).get(speaker_id) or {}).get('pitchShiftSemitones', 0.0))
+        from app.services.tts import resolve_voice_attributes
+
+        assigned_sp = ((context.doc.get('voiceAssignments') or {}).get(speaker_id) or {})
+        eff_prov = 'navoiy' if ((context.doc.get('ttsProvider') or settings.tts_provider) == 'navoiy' or tts_item.get('model') == 'navoiy-tts') else 'gemini'
+        _, _, pitch_semitones = resolve_voice_attributes(
+            tts_item.get('voice', ''), assigned_sp, provider=eff_prov, is_override=bool(seg.get('voiceOverride'))
+        )
         out_wav = seg_dir / f'{seg_id}.wav'
         time_stretch(src_wav, out_wav, tempo, pitch_semitones=pitch_semitones)
         _trim_edge_silence(out_wav)

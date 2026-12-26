@@ -264,6 +264,7 @@ def edit_dialogue_segment(segment_id: str, body: DialogueEdit, request: Request,
         if not clean_text:
             raise HTTPException(422, 'Matn bo‘sh bo‘lmasligi kerak')
         target_seg['text'] = clean_text
+        target_seg['manualEdited'] = True
         target_seg.pop('annotatedText', None)
     if body.voice is not None:
         target_seg['voiceOverride'] = body.voice

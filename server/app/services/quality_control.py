@@ -210,6 +210,9 @@ def check_quality(path: Path, context) -> dict:
         }
 
     orig_segments = transcript.get('segments', [])
+    speakers_path = root / 'transcripts/speakers.json'
+    if speakers_path.is_file():
+        orig_segments = json.loads(speakers_path.read_text(encoding='utf-8')).get('segments', orig_segments)
     trans_by_id = {s['id']: s for s in translation.get('segments', [])}
     tts_by_id = {s['segmentId']: s for s in tts_manifest.get('segments', [])}
     sync_by_id = {s['segmentId']: s for s in sync_manifest.get('segments', [])}
@@ -266,16 +269,20 @@ def check_quality(path: Path, context) -> dict:
             issues.extend(t_seg.get('issues') or ['translation_needs_review'])
             translation_issue_count += 1
 
+        override_voice = (t_seg.get('voiceOverride') if t_seg else None) or None
+        is_user_customized = bool(t_seg and (t_seg.get('manualEdited') or override_voice))
+
         if tts_item:
             sp_id = tts_item.get('speakerId', 'UNKNOWN')
             assigned = assignments.get(sp_id)
-            if sp_id == 'UNKNOWN':
+            expected_voice = override_voice or (assigned.get('voice') if assigned else None)
+            if sp_id == 'UNKNOWN' and not override_voice:
                 issues.append('unknown_speaker_voice')
                 voice_mismatch_count += 1
-            elif assigned and assigned.get('voice') != tts_item.get('voice'):
+            elif expected_voice and expected_voice != tts_item.get('voice'):
                 issues.append('stale_voice_assignment')
                 voice_mismatch_count += 1
-            if duplicate_voices:
+            if duplicate_voices and not override_voice:
                 issues.append('duplicate_speaker_voice')
                 voice_mismatch_count += 1
 
@@ -292,11 +299,13 @@ def check_quality(path: Path, context) -> dict:
             if not verdict.pronunciationOk:
                 issues.append('pronunciation_issue')
                 pronunciation_issue_count += 1
-                needs_audio_repair = True
+                if not is_user_customized:
+                    needs_audio_repair = True
             if not verdict.emotionMatch:
                 issues.append('emotion_mismatch')
                 emotion_mismatch_count += 1
-                needs_audio_repair = True
+                if not is_user_customized:
+                    needs_audio_repair = True
             issues.extend(verdict.issues)
 
         if 'stale_voice_assignment' in issues:
@@ -308,13 +317,16 @@ def check_quality(path: Path, context) -> dict:
 
         repaired = False
         if needs_audio_repair and t_seg and tts_item and t_seg.get('text', '').strip():
+            from app.services.tts import resolve_voice_attributes
+
             sp_id = tts_item.get('speakerId', 'UNKNOWN')
             assigned = assignments.get(sp_id) or {}
-            voice = assigned.get('voice') or tts_item.get('voice') or 'Charon'
+            provider = context.doc.get('ttsProvider') or settings.tts_provider
+            voice = override_voice or assigned.get('voice') or tts_item.get('voice') or 'Charon'
             model = assigned.get('model') or tts_item.get('model') or settings.gemini_tts_model
-            age_group = assigned.get('ageGroup', 'unknown')
-            gender = assigned.get('gender', 'unknown')
-            pitch_semitones = float(assigned.get('pitchShiftSemitones', 0.0))
+            gender, age_group, pitch_semitones = resolve_voice_attributes(
+                voice, assigned, provider=provider, is_override=bool(override_voice)
+            )
             if model:
                 repaired = _repair_segment(root, context, t_seg, emotions_by_id.get(sid), voice, model, issues, age_group=age_group, pitch_semitones=pitch_semitones, gender=gender)
                 if repaired:

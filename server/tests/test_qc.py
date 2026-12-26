@@ -218,3 +218,55 @@ def test_qc_endpoint(client):
         assert client.get(f'/api/jobs/{uid}/qc').status_code == 200
     finally:
         main.app.state.store.remove(uid)
+
+
+def test_qc_preserves_voice_override(tmp_path):
+    video = _setup_job_dir(tmp_path, bg_amp=0.01)
+    trans = json.loads((tmp_path / 'translated/dialogue_uz.json').read_text(encoding='utf-8'))
+    trans['segments'][0]['voiceOverride'] = 'Charon'
+    trans['segments'][0]['manualEdited'] = True
+    (tmp_path / 'translated/dialogue_uz.json').write_text(json.dumps(trans), encoding='utf-8')
+
+    tts_m = json.loads((tmp_path / 'tts/manifest.json').read_text(encoding='utf-8'))
+    tts_m['segments'][0]['voice'] = 'Charon'
+    (tmp_path / 'tts/manifest.json').write_text(json.dumps(tts_m), encoding='utf-8')
+
+    sync_m = {
+        'segments': [
+            {'segmentId': 'seg_01', 'tempo': 1.0, 'needsReview': False, 'file': 'sync/segments/seg_01.wav'},
+            {'segmentId': 'seg_02', 'tempo': 1.0, 'needsReview': False, 'file': 'sync/segments/seg_02.wav'},
+        ]
+    }
+    (tmp_path / 'sync/manifest.json').write_text(json.dumps(sync_m), encoding='utf-8')
+    (tmp_path / 'mix/manifest.json').write_text(json.dumps({'clippingDetected': False, 'balanceStatus': 'ok'}), encoding='utf-8')
+
+    def fake_gen(*_a, **_k):
+        return {
+            'candidates': [{
+                'finishReason': 'STOP',
+                'content': {'parts': [{'text': json.dumps({'segments': [
+                    {'segmentId': 'seg_01', 'translationOk': True, 'pronunciationOk': False, 'emotionMatch': False, 'issues': []},
+                    {'segmentId': 'seg_02', 'translationOk': True, 'pronunciationOk': True, 'emotionMatch': True, 'issues': []},
+                ]})}]},
+            }]
+        }
+
+    ctx = SimpleNamespace(
+        doc={
+            'durationSeconds': 3.0,
+            'voiceAssignments': {
+                'SPEAKER_01': {'voice': 'Kore', 'model': 'gemini-2.5-flash-preview-tts', 'gender': 'female'},
+                'SPEAKER_02': {'voice': 'Puck', 'model': 'gemini-2.5-flash-preview-tts', 'gender': 'male'},
+            },
+        },
+        results={'separating_dialogue': {'output': {'parts': [{'dialogue': 'part_000000_dialogue.wav', 'background': 'part_000000_background.wav'}]}}},
+        check_stop=lambda: None,
+        report=lambda pct, **kw: None,
+        generate=fake_gen,
+    )
+    out = check_quality(video, ctx)
+    assert out['repairedCount'] == 0
+    rep = json.loads((tmp_path / 'qc/report.json').read_text(encoding='utf-8'))
+    seg1_rep = next(s for s in rep['segments'] if s['segmentId'] == 'seg_01')
+    assert 'stale_voice_assignment' not in seg1_rep['issues']
+    assert seg1_rep['repaired'] is False

@@ -39,10 +39,14 @@ def parse_response(response, duration):
     result = Transcript.model_validate_json(''.join(p.get('text','') for p in parts if not p.get('thought')))
     cleaned_segments = []
     for segment in result.segments:
-        if segment.end <= segment.start or not segment.text.strip():
+        if segment.end < segment.start or not segment.text.strip():
             raise ValueError('Invalid transcription timestamps')
         if segment.start >= duration:
             continue
+        if segment.end == segment.start:
+            segment.end = min(duration, segment.start + 0.8)
+            if segment.end <= segment.start:
+                continue
         if segment.end > duration:
             segment.end = duration
         cleaned_segments.append(segment)

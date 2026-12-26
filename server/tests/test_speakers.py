@@ -78,3 +78,31 @@ def test_integrate_never_reuses_id_across_genders():
     assert registry['SPEAKER_01']['gender'] == 'male'
     assert registry['SPEAKER_02']['gender'] == 'female'
     assert turns[1]['speakerId'] == 'SPEAKER_02'
+
+
+def test_verify_speakers_multimodal_acoustic_f0_veto(tmp_path, monkeypatch):
+    sr = 16000
+    t = np.linspace(0, 2.5, int(2.5 * sr), endpoint=False, dtype=np.float32)
+    baritone_male = 0.25 * np.sin(2 * np.pi * 120.0 * t)
+    registry = {
+        'SPEAKER_05': {
+            'id': 'SPEAKER_05',
+            'gender': 'male',
+            'ageGroup': 'adult',
+            'reference': {'start': 0.0, 'end': 2.5},
+        }
+    }
+    turns = [{'start': 0.0, 'end': 2.5, 'speakerId': 'SPEAKER_05', 'uncertain': False}]
+    monkeypatch.setattr(speaker_detection, '_collect_speaker_audio', lambda *_a, **_k: baritone_male)
+
+    class FakeCtx:
+        def generate(self, *_a, **_k):
+            return {
+                'candidates': [{
+                    'finishReason': 'STOP',
+                    'content': {'parts': [{'text': '{"speakers":[{"speakerId":"SPEAKER_05","gender":"female","ageGroup":"adult"}]}'}]},
+                }]
+            }
+
+    speaker_detection.verify_speakers_multimodal(tmp_path / 'v.mp4', tmp_path, [('d.wav', 0.0, 5.0)], registry, FakeCtx(), turns=turns)
+    assert registry['SPEAKER_05']['gender'] == 'male'

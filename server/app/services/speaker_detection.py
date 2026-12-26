@@ -135,7 +135,7 @@ def _collect_speaker_audio(files, turns: list[dict], speaker_id: str, max_second
 
 
 def _estimate_f0_stats(samples: np.ndarray, sr: int = 16000) -> tuple[float | None, float | None, int]:
-    if len(samples) < int(0.6 * sr):
+    if len(samples) < int(0.55 * sr):
         return None, None, 0
     try:
         import librosa
@@ -145,23 +145,41 @@ def _estimate_f0_stats(samples: np.ndarray, sr: int = 16000) -> tuple[float | No
         rms = librosa.feature.rms(y=samples, frame_length=frame_length, hop_length=hop_length)[0]
         if len(rms) == 0:
             return None, None, 0
-        thresh = max(0.010, float(np.percentile(rms, 90)) * 0.25)
-        f0, voiced_flag, voiced_probs = librosa.pyin(
-            samples, fmin=75.0, fmax=320.0, sr=sr, frame_length=frame_length, hop_length=hop_length
+        zcr = librosa.feature.zero_crossing_rate(y=samples, frame_length=frame_length, hop_length=hop_length)[0]
+        f0 = librosa.yin(
+            samples, fmin=50.0, fmax=350.0, sr=sr, frame_length=frame_length, hop_length=hop_length
         )
-        n = min(len(rms), len(f0))
+        thresh = max(0.006, float(np.percentile(rms, 90)) * 0.22)
+        n = min(len(rms), len(zcr), len(f0))
         mask = (
             (rms[:n] > thresh)
-            & voiced_flag[:n]
-            & (voiced_probs[:n] >= 0.50)
+            & (zcr[:n] < 0.16)
             & np.isfinite(f0[:n])
+            & (f0[:n] > 52.0)
+            & (f0[:n] < 335.0)
         )
         voiced = f0[:n][mask]
-        if len(voiced) < 15:
+        if len(voiced) < 12:
             return None, None, int(len(voiced))
         return float(np.median(voiced)), float(np.percentile(voiced, 25)), int(len(voiced))
     except Exception:
         return None, None, 0
+
+
+def _classify_acoustic_gender(
+    med_f0: float | None,
+    p25_f0: float | None,
+    voiced_cnt: int,
+    min_frames: int = 12,
+) -> str | None:
+    """Classify vocal pitch into 'male', 'female', or None (borderline 160-180 Hz)."""
+    if med_f0 is None or voiced_cnt < min_frames:
+        return None
+    if med_f0 < 160.0 or (med_f0 < 172.0 and (p25_f0 or 999.0) < 140.0):
+        return 'male'
+    if med_f0 >= 178.0 and (p25_f0 or 0.0) >= 148.0:
+        return 'female'
+    return None
 
 
 @lru_cache(maxsize=1)
@@ -210,11 +228,10 @@ def refine_speakers_acoustically(files, registry: dict[str, dict], turns: list[d
         audio = _collect_speaker_audio(files, turns, sid)
         audios[sid] = audio
         med_f0, p25_f0, voiced_cnt = _estimate_f0_stats(audio)
-        if med_f0 is not None and voiced_cnt >= 15 and info.get('ageGroup') != 'child':
-            if med_f0 < 152.0:
-                info['gender'] = 'male'
-            elif med_f0 > 195.0 and (p25_f0 or 0.0) > 170.0:
-                info['gender'] = 'female'
+        if info.get('ageGroup') != 'child':
+            acoustic_g = _classify_acoustic_gender(med_f0, p25_f0, voiced_cnt, min_frames=12)
+            if acoustic_g in ('male', 'female'):
+                info['gender'] = acoustic_g
 
     embeddings: dict[str, np.ndarray] = {}
     for sid, audio in audios.items():
@@ -254,7 +271,7 @@ def refine_speakers_acoustically(files, registry: dict[str, dict], turns: list[d
             if sim > best_sim:
                 best_sim = sim
                 best_target = target_id
-        if best_target and best_sim >= 0.72:
+        if best_target and best_sim >= 0.70:
             remap[sid] = best_target
         else:
             kept_ids.append(sid)
@@ -298,35 +315,62 @@ def _extract_frame_jpeg(video_path, timestamp: float) -> bytes | None:
         return None
 
 
-def verify_speakers_multimodal(video_path, root, files, registry: dict[str, dict], context) -> None:
-    """Confirm each speaker's gender and ageGroup using BOTH their exact speaking frame and 3s audio clip."""
+def verify_speakers_multimodal(
+    video_path,
+    root,
+    files,
+    registry: dict[str, dict],
+    context,
+    turns: list[dict] | None = None,
+    transcript_segments: list[dict] | None = None,
+) -> None:
+    """Confirm each speaker's gender and ageGroup using clean vocal audio + spoken lines, protected by acoustic F0 veto."""
     if not registry or not files or not getattr(context, 'generate', None):
         return
     parts: list[dict] = [{
         'text': (
-            'Verify the gender (female, male, unknown) and approximate ageGroup '
-            '(child, young, adult, senior, unknown) of each speaker below by checking BOTH '
-            'their video frame (person speaking at that timestamp) AND their voice audio clip. '
-            'Pay close attention: never label an adult male as female or a female as male.'
+            'Determine the exact gender (female, male, unknown) and approximate ageGroup '
+            '(child, young, adult, senior, unknown) of each speaker below STRICTLY from their '
+            'VOICE AUDIO timbre/pitch and self-referential spoken lines. '
+            'Do NOT confuse who a speaker talks ABOUT with who the speaker IS. '
+            'Distinguish young boys (ageGroup=child, gender=male) from adult/young women (gender=female). '
+            'Never label a baritone/tenor adult male voice as female or a female voice as male.'
         )
     }]
     audio_seconds = 0.0
+    acoustic_stats: dict[str, tuple[float | None, float | None, int]] = {}
     for sid, info in registry.items():
         ref = info.get('reference') or {}
         start = float(ref.get('start', 0.0))
         end = float(ref.get('end', start + 2.5))
-        mid = (start + end) / 2.0
-        parts.append({'text': f'{sid} (draft gender={info.get("gender")}, age={info.get("ageGroup")})'})
-        frame_bytes = _extract_frame_jpeg(video_path, mid)
-        if frame_bytes:
-            parts.append({'inlineData': {'mimeType': 'image/jpeg', 'data': base64.b64encode(frame_bytes).decode()}})
-        try:
-            clip = read_clip(files, start, min(end, start + 3.5))
-            if len(clip) > 0:
-                parts.append(audio_part(clip))
-                audio_seconds += len(clip) / 16000.0
-        except Exception:
-            pass
+        clip = np.zeros(0, dtype=np.float32)
+        if turns:
+            clip = _collect_speaker_audio(files, turns, sid, max_seconds=5.5)
+        if len(clip) < int(0.6 * 16000):
+            try:
+                clip = read_clip(files, start, min(end, start + 4.0))
+            except Exception:
+                clip = np.zeros(0, dtype=np.float32)
+        med_f0, p25_f0, vc = _estimate_f0_stats(clip)
+        acoustic_stats[sid] = (med_f0, p25_f0, vc)
+
+        sample_lines: list[str] = []
+        if transcript_segments and turns:
+            sid_intervals = [(float(t['start']), float(t['end'])) for t in turns if t.get('speakerId') == sid]
+            for seg in transcript_segments:
+                s_a, s_b = float(seg['start']), float(seg['end'])
+                if any(min(t_b, s_b) - max(t_a, s_a) >= 0.35 for t_a, t_b in sid_intervals):
+                    sample_lines.append(str(seg.get('text', '')).strip())
+                    if len(sample_lines) >= 3:
+                        break
+        f0_hint = f', measured_median_f0={med_f0:.1f}Hz, p25_f0={p25_f0:.1f}Hz' if med_f0 and p25_f0 else ''
+        lines_hint = f' | spoken_lines={sample_lines}' if sample_lines else ''
+        parts.append({
+            'text': f'{sid} (draft gender={info.get("gender")}, age={info.get("ageGroup")}{f0_hint}){lines_hint}'
+        })
+        if len(clip) > 0:
+            parts.append(audio_part(clip))
+            audio_seconds += len(clip) / 16000.0
 
     if audio_seconds <= 0.0:
         return
@@ -346,11 +390,21 @@ def verify_speakers_multimodal(video_path, root, files, registry: dict[str, dict
         text = ''.join(p.get('text', '') for p in candidate.get('content', {}).get('parts', []) if not p.get('thought'))
         parsed = SpeakerVerifyResult.model_validate_json(text)
         for item in parsed.speakers:
-            if item.speakerId in registry:
-                if item.gender in ('male', 'female'):
-                    registry[item.speakerId]['gender'] = item.gender
-                if item.ageGroup != 'unknown':
-                    registry[item.speakerId]['ageGroup'] = item.ageGroup
+            if item.speakerId not in registry:
+                continue
+            if item.ageGroup != 'unknown':
+                registry[item.speakerId]['ageGroup'] = item.ageGroup
+            final_age = registry[item.speakerId].get('ageGroup', 'unknown')
+            med_f0, p25_f0, vc = acoustic_stats.get(item.speakerId, (None, None, 0))
+            if final_age != 'child' and med_f0 is not None and p25_f0 is not None and vc >= 20:
+                if med_f0 <= 155.0 and p25_f0 <= 138.0:
+                    registry[item.speakerId]['gender'] = 'male'
+                    continue
+                if med_f0 >= 195.0 and p25_f0 >= 168.0:
+                    registry[item.speakerId]['gender'] = 'female'
+                    continue
+            if item.gender in ('male', 'female'):
+                registry[item.speakerId]['gender'] = item.gender
     except Exception:
         return
 
@@ -382,13 +436,7 @@ def _split_mismatched_chunk_turns(
             continue
         audio = _collect_speaker_audio(files, sid_turns, sid, max_seconds=6.0)
         med_f0, p25_f0, voiced_cnt = _estimate_f0_stats(audio)
-        if med_f0 is None or voiced_cnt < 15:
-            continue
-        actual_gender = None
-        if med_f0 < 152.0:
-            actual_gender = 'male'
-        elif med_f0 > 195.0 and (p25_f0 or 0.0) > 170.0:
-            actual_gender = 'female'
+        actual_gender = _classify_acoustic_gender(med_f0, p25_f0, voiced_cnt, min_frames=14)
         if actual_gender and actual_gender != expected_gender:
             new_id = f'SPEAKER_{len(registry) + 1:02d}'
             longest = max(sid_turns, key=lambda x: float(x['end']) - float(x['start']))
@@ -405,6 +453,95 @@ def _split_mismatched_chunk_turns(
             )
             for t in sid_turns:
                 t['speakerId'] = new_id
+
+
+def _reassign_gender_mismatched_segments(
+    files,
+    registry: dict[str, dict],
+    turns: list[dict],
+    segments: list[dict],
+) -> None:
+    """Route any segment whose vocal F0 strongly contradicts its matched speaker to a matching-gender speaker."""
+    if not files or not segments:
+        return
+    speaker_embs: dict[str, np.ndarray] = {}
+    for seg in segments:
+        s_start, s_end = float(seg['start']), float(seg['end'])
+        dur = s_end - s_start
+        sids = seg.get('speakerIds') or []
+        cur_sid = sids[0] if sids else None
+        cur_info = registry.get(cur_sid) if cur_sid else None
+        if cur_info and cur_info.get('ageGroup') == 'child':
+            continue
+        if cur_sid and dur < 1.4:
+            continue
+        if dur < 0.7:
+            continue
+        try:
+            clip = read_clip(files, s_start, min(s_end, s_start + 5.0))
+        except Exception:
+            continue
+        med_f0, p25_f0, vc = _estimate_f0_stats(clip)
+        if med_f0 is None or p25_f0 is None:
+            continue
+
+        target_gender = None
+        cur_gender = (cur_info or {}).get('gender', 'unknown')
+        if not cur_sid:
+            target_gender = _classify_acoustic_gender(med_f0, p25_f0, vc, min_frames=14)
+        elif vc >= 20:
+            if cur_gender == 'female' and med_f0 <= 148.0 and p25_f0 <= 132.0:
+                target_gender = 'male'
+            elif cur_gender == 'male' and med_f0 >= 202.0 and p25_f0 >= 175.0:
+                target_gender = 'female'
+
+        if target_gender not in ('male', 'female'):
+            continue
+
+        candidates = [
+            sid for sid, info in registry.items()
+            if info.get('gender') == target_gender and info.get('ageGroup') != 'child'
+        ]
+        chosen_sid = None
+        if candidates:
+            if not speaker_embs:
+                for sid in registry:
+                    emb = _extract_speaker_embedding(_collect_speaker_audio(files, turns, sid, max_seconds=8.0))
+                    if emb is not None:
+                        speaker_embs[sid] = emb
+            seg_emb = _extract_speaker_embedding(clip)
+            if seg_emb is not None:
+                scored = [
+                    (float(np.dot(seg_emb, speaker_embs[c])), c)
+                    for c in candidates if c in speaker_embs
+                ]
+                if scored:
+                    best_sim, best_c = max(scored)
+                    if best_sim >= 0.50:
+                        chosen_sid = best_c
+            if chosen_sid is None:
+                seg_mid = (s_start + s_end) / 2.0
+                cand_set = set(candidates)
+                nearest = min(
+                    (t for t in turns if t.get('speakerId') in cand_set),
+                    key=lambda t: min(abs(float(t['start']) - seg_mid), abs(float(t['end']) - seg_mid)),
+                    default=None,
+                )
+                chosen_sid = nearest['speakerId'] if nearest else candidates[0]
+        else:
+            chosen_sid = f'SPEAKER_{len(registry) + 1:02d}'
+            registry[chosen_sid] = dict(
+                id=chosen_sid,
+                name=f'Personaj {len(registry) + 1}',
+                gender=target_gender,
+                ageGroup='young' if target_gender == 'female' else 'adult',
+                description=f'Segment F0-routed {target_gender} speaker',
+                reference=dict(start=s_start, end=min(s_end, s_start + 3.5)),
+            )
+
+        if chosen_sid:
+            seg['speakerIds'] = [chosen_sid] + [x for x in sids if x != chosen_sid]
+            seg['speakerUncertain'] = False
 
 
 def _merge_breath_groups(segments: list[dict], max_gap: float = 0.55, max_duration: float = 10.0) -> list[dict]:
@@ -544,11 +681,10 @@ def detect(path,context):
             for t in sid_turns:
                 clip = read_clip(files, float(t['start']), min(float(t['end']), float(t['start']) + 5.0))
                 med_f0, p25_f0, vc = _estimate_f0_stats(clip)
-                if med_f0 is None or vc < 12:
-                    continue
-                if med_f0 < 152.0:
+                turn_g = _classify_acoustic_gender(med_f0, p25_f0, vc, min_frames=12)
+                if turn_g == 'male':
                     male_turns.append(t)
-                elif med_f0 > 195.0 and (p25_f0 or 0.0) > 170.0:
+                elif turn_g == 'female':
                     female_turns.append(t)
             if male_turns and female_turns:
                 minority = female_turns if len(male_turns) >= len(female_turns) else male_turns
@@ -619,7 +755,8 @@ def detect(path,context):
             integrate(Diarization.model_validate_json(text),registry,turns,start,end-start)
             _split_mismatched_chunk_turns(files,registry,turns,prev_ids,prev_turn_count)
     refine_speakers_acoustically(files,registry,turns)
-    verify_speakers_multimodal(path,root,files,registry,context)
+    verify_speakers_multimodal(path,root,files,registry,context,turns=turns,transcript_segments=transcript['segments'])
+    refine_speakers_acoustically(files,registry,turns)
     turns.sort(key=lambda t:(t['start'],t['end']))
     overlaps=[]
     for i,turn in enumerate(turns):
@@ -649,6 +786,7 @@ def detect(path,context):
                 overlap_by_sid[nearest['speakerId']]=0.05
         seg['speakerIds']=sorted(overlap_by_sid,key=lambda s:(-overlap_by_sid[s],s))
         seg['speakerUncertain']=not overlap_by_sid or any(t['uncertain'] or not t['speakerId'] for t in matching)
+    _reassign_gender_mismatched_segments(files,registry,turns,transcript['segments'])
     transcript['segments']=_merge_breath_groups(transcript['segments'])
     output=dict(speakers=list(registry.values()),turns=turns,overlaps=overlaps,segments=transcript['segments'],
                 manualReviewRequired=True,method=method)
