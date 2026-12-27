@@ -455,6 +455,16 @@ def _split_mismatched_chunk_turns(
                 t['speakerId'] = new_id
 
 
+def _same_voice_across_pitch_change(files, turns, speaker_id, minority):
+    """A short shout or a low aside can move F0 across the pitch threshold."""
+    if sum(t['end'] - t['start'] for t in minority) > 4.0:
+        return False
+    others = [turn for turn in turns if turn not in minority]
+    ref = _extract_speaker_embedding(_collect_speaker_audio(files, others, speaker_id))
+    cue = _extract_speaker_embedding(_collect_speaker_audio(files, minority, speaker_id))
+    return ref is not None and cue is not None and float(np.dot(ref, cue)) >= 0.60
+
+
 def _reassign_gender_mismatched_segments(
     files,
     registry: dict[str, dict],
@@ -511,6 +521,8 @@ def _reassign_gender_mismatched_segments(
                         speaker_embs[sid] = emb
             seg_emb = _extract_speaker_embedding(clip)
             if seg_emb is not None:
+                if cur_sid in speaker_embs and float(np.dot(seg_emb, speaker_embs[cur_sid])) >= 0.60:
+                    continue
                 scored = [
                     (float(np.dot(seg_emb, speaker_embs[c])), c)
                     for c in candidates if c in speaker_embs
@@ -688,6 +700,8 @@ def detect(path,context):
                     female_turns.append(t)
             if male_turns and female_turns:
                 minority = female_turns if len(male_turns) >= len(female_turns) else male_turns
+                if _same_voice_across_pitch_change(files, sid_turns, sid, minority):
+                    continue
                 min_gender = 'female' if minority is female_turns else 'male'
                 maj_gender = 'male' if min_gender == 'female' else 'female'
                 registry[sid]['gender'] = maj_gender

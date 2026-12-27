@@ -88,7 +88,7 @@ STAGES = (*PREPARATION, Stage("extracting_audio", extract, weight=400),
           Stage("transcribing", transcribe, weight=500), Stage('extracting_frames',extract_frames,weight=300),
           Stage('detecting_speakers',detect,weight=500),Stage('analyzing_emotions',analyze,weight=500),
           Stage('translating',translate,weight=500),Stage('assigning_voices',assign,weight=100),
-          Stage('synthesizing_tts',synthesize,weight=800),Stage('synchronizing_audio',align_speech,weight=500),
+          Stage('synthesizing_tts',synthesize,version=2,weight=800),Stage('synchronizing_audio',align_speech,weight=500),
           Stage('mixing_audio',mix_audio,weight=400),Stage('checking_quality',check_quality,weight=400),
           Stage('exporting_video',export_video,weight=300))
 

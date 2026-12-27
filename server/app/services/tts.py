@@ -1,4 +1,4 @@
-"""Per-segment Uzbek Gemini Flash TTS synthesis with emotion/pace prompts and audio cache."""
+"""Per-segment Uzbek speech synthesis with Navoiy or Gemini and a per-job cache."""
 import base64
 import hashlib
 import io
@@ -275,8 +275,38 @@ def _write_manifest(output_dir: Path, payload: dict) -> None:
     tmp.replace(output_dir / 'manifest.json')
 
 
+def navoiy_request(segment, perf, voice, speaker_id, refs, assigned):
+    """Build identical performance input and cache identity for all synthesis paths."""
+    from app.services.navoiy_tts import prepare_navoiy_text, resolve_navoiy_reference
+
+    ref, seed = resolve_navoiy_reference(voice, speaker_id, refs)
+    gender, age, _ = resolve_voice_attributes(
+        voice, assigned, provider='navoiy', is_override=bool(segment.get('voiceOverride'))
+    )
+    text = prepare_navoiy_text(segment, perf)
+    config = dict(version=3, speaker=speaker_id, seed=seed, gender=gender, age=age,
+                  reference=hashlib.sha256(ref.read_bytes()).hexdigest(),
+                  performance={k: (perf or {}).get(k) for k in ('emotion', 'delivery', 'speed', 'pace')})
+    key = _cache_key('navoiy-tts', voice, segment['text'], text, config, provider='navoiy')
+    return dict(text=text, ref_wav=ref, perf=perf, gender=gender, age_group=age, seed=seed), key
+
+
+def update_take(root, sid, voice, key, meta):
+    """Update the manifest after a timing edit or a fresh QC take."""
+    target = root / 'tts'
+    if not (target / 'manifest.json').is_file():
+        return
+    manifest = json.loads((target / 'manifest.json').read_text(encoding='utf-8'))
+    for item in manifest['segments']:
+        if item['segmentId'] == sid:
+            item.update(meta)
+            item.update(voice=voice, cacheKey=key, cached=False)
+            _write_manifest(target, manifest)
+            return
+
+
 def synthesize(path: Path, context) -> dict:
-    """Synthesize per-segment Uzbek dubbing audio using Gemini Flash TTS."""
+    """Synthesize dialogue with the provider selected for this job."""
     root = path.parent.parent
     translation_path = root / 'translated/dialogue_uz.json'
     if not translation_path.is_file():
@@ -309,12 +339,7 @@ def synthesize(path: Path, context) -> dict:
     default_model = 'navoiy-tts' if provider == 'navoiy' else settings.gemini_tts_model
     navoiy_refs = None
     if provider == 'navoiy':
-        from app.services.navoiy_tts import (
-            build_navoiy_instruction,
-            extract_speaker_references,
-            resolve_navoiy_reference,
-            synthesize_navoiy_segment,
-        )
+        from app.services.navoiy_tts import extract_speaker_references, synthesize_navoiy_segment
 
         navoiy_refs = extract_speaker_references(root)
     results = []
@@ -336,11 +361,7 @@ def synthesize(path: Path, context) -> dict:
         if provider == 'navoiy':
             model = 'navoiy-tts'
             voice = voice or assigned.get('voice') or 'navoiy_clone'
-            gender, age_group, _ = resolve_voice_attributes(voice, assigned, provider='navoiy', is_override=is_override)
-            ref_wav, ref_seed = resolve_navoiy_reference(voice, speaker_id, navoiy_refs)
-            navoiy_text = (seg.get('annotatedText') or seg['text']).strip()
-            instruction = build_navoiy_instruction(perf, gender=gender, age_group=age_group)
-            key = _cache_key(model, f'{speaker_id}:{voice}:{ref_seed}', navoiy_text, instruction, {'provider': 'navoiy'}, provider='navoiy')
+            request, key = navoiy_request(seg, perf, voice, speaker_id, navoiy_refs, assigned)
         else:
             gender, age_group, _ = resolve_voice_attributes(voice, assigned, provider='gemini', is_override=is_override)
             payload, prompt = build_tts_payload(seg, perf, voice, model, age_group=age_group)
@@ -354,24 +375,13 @@ def synthesize(path: Path, context) -> dict:
             meta = _valid_cached_wav(wav_path)
             if meta is not None:
                 cached_hits += 1
-                results.append(dict(
-                    segmentId=seg_id,
-                    speakerId=speaker_id,
-                    voice=voice,
-                    model=model,
-                    file=f'tts/{seg_id}.wav',
-                    cacheKey=key,
-                    status='done',
-                    cached=True,
-                    **meta,
-                ))
+                results.append({**prev, **meta, 'cached': True, 'speakerId': speaker_id,
+                                'voice': voice, 'file': f'tts/{seg_id}.wav'})
                 continue
 
         try:
             if provider == 'navoiy':
-                raw_wav, meta = synthesize_navoiy_segment(
-                    navoiy_text, ref_wav, perf=perf, gender=gender, age_group=age_group, seed=ref_seed
-                )
+                raw_wav, meta = synthesize_navoiy_segment(**request)
             else:
                 response = context.generate(root, model, payload)
                 raw_wav, meta = decode_tts_audio(response)

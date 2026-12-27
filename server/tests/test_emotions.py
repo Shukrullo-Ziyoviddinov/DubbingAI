@@ -21,6 +21,16 @@ def test_reject_missing_ids():
         validate_result(Analysis(performances=[bad]),[{'id':'a'}],0,2)
 
 
+def test_breath_belongs_to_its_own_turn():
+    from app.services.emotion_analysis import Event, _event_in_turn
+    seg = dict(start=48.0, end=53.6)
+    for a in (48.7, 18.7, 0.7):
+        ev = _event_in_turn(Event(kind='breath', start=a, end=a+.4), seg, 30.0)
+        assert ev.start == pytest.approx(18.7)
+        assert ev.end == pytest.approx(19.1)
+    assert _event_in_turn(Event(kind='pause', start=7.9, end=8.1), seg, 30.0) is None
+
+
 def test_multimodal_payload_and_output(tmp_path):
     for folder in ('transcripts','frames','audio/original'):
         (tmp_path/folder).mkdir(parents=True,exist_ok=True)

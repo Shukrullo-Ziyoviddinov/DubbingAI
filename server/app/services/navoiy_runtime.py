@@ -96,10 +96,13 @@ def load_navoiy_tts():
     model = CosyVoice2(str(base_model_dir), load_jit=False, load_trt=False, fp16=use_fp16)
 
     joint_ckpt = model_dir / 'emotion_600h_joint.pt'
-    if joint_ckpt.is_file() and hasattr(model, 'model') and hasattr(model.model, 'llm'):
-        state = torch.load(str(joint_ckpt), map_location='cpu', weights_only=True)
-        state = _unwrap_state_dict(state)
-        model.model.llm.load_state_dict(state, strict=False)
-        model.model.llm.eval()
+    if not joint_ckpt.is_file():
+        raise RuntimeError(f'Missing Uzbek Navoiy TTS checkpoint: {joint_ckpt}')
+    state = _unwrap_state_dict(torch.load(str(joint_ckpt), map_location='cpu', weights_only=True))
+    llm = model.model.llm
+    incompatible = llm.load_state_dict(state, strict=False)
+    if set(incompatible.missing_keys).intersection(dict(llm.named_parameters())):
+        raise RuntimeError('Incomplete Navoiy TTS weights for this CosyVoice2 model')
+    llm.eval()
 
     return model

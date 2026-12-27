@@ -75,6 +75,7 @@ def transcribe(path, context):
         raise ValueError('Invalid transcript directory')
     source = context.results['separating_dialogue']['output']
     segments, warnings = [], []
+    boundary_cues = []
     offset = 0.0
     chunk_count = 0
     model = settings.gemini_transcription_model
@@ -86,6 +87,9 @@ def transcribe(path, context):
             duration = audio.frames/audio.samplerate
             hop = WINDOW * audio.samplerate
             for start in range(0, audio.frames, hop):
+                if start and CONTEXT and audio.frames - start < audio.samplerate // 20:
+                    # The preceding window already includes this fractional tail.
+                    break
                 context.check_stop()
                 context.report(int(100*(part_no+start/audio.frames)/len(source['parts'])))
                 left = max(0,start-CONTEXT*audio.samplerate)
@@ -103,6 +107,8 @@ def transcribe(path, context):
                 sf.write(buffer,data,16000,format='WAV',subtype='PCM_16')
                 prompt = ('Transcribe audible speech verbatim in its original language. Do not translate. '
                     'Ignore music and effects. Never invent speech. Return empty segments for no speech. '
+                    'Keep brief replies, interruptions, hesitant starts and one-word questions even at '
+                    'the edges. Split on speaker changes. Include the whole final word in each interval. '
                     'Split into short utterances. Numeric start/end are seconds relative to this clip, '
                     'not the whole movie. Mark uncertain words/utterances uncertain=true. '
                     'language must be a BCP-47 language code, or und if unknown. '
@@ -116,13 +122,23 @@ def transcribe(path, context):
                 for seg in result.segments:
                     a,b = left/audio.samplerate+seg.start,left/audio.samplerate+seg.end
                     midpoint = (a+b)/2
-                    if not start/audio.samplerate <= midpoint < min(duration,(start+hop)/audio.samplerate):
-                        continue
                     item = seg.model_dump()
                     item.update(start=round(offset+a,3),end=round(offset+min(b,duration),3))
-                    segments.append(item)
+                    if item['end'] <= item['start']:
+                        continue
+                    if start/audio.samplerate <= midpoint < min(duration,(start+hop)/audio.samplerate):
+                        segments.append(item)
+                    elif b - a >= 0.15:
+                        boundary_cues.append(item)
                 chunk_count += 1
             offset += duration
+    # The adjacent window may have missed a word or returned a timestamp outside
+    # its clip. Only recover cues with no other speech at that position.
+    for item in boundary_cues:
+        if not any(s['start'] < item['end'] + .08 and s['end'] > item['start'] - .08
+                   for s in segments):
+            segments.append({**item, 'uncertain': True})
+            warnings.append('recovered_boundary_utterance')
     segments.sort(key=lambda s:(s['start'],s['end']))
     unique = []
     for item in segments:

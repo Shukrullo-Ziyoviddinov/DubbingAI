@@ -67,6 +67,19 @@ def validate_result(data,segments,clip_start,clip_end):
                 event.end=max_dur
 
 
+def _event_in_turn(event, segment, clip_start):
+    """Prefer clip-relative seconds. Accept absolute or turn-relative cues only inside this turn."""
+    if event.end <= event.start:
+        return None
+    start, end = segment['start'], segment['end']
+    for origin in (clip_start, 0.0, start):
+        left = max(start, origin + event.start)
+        right = min(end, origin + event.end)
+        if right - left >= (event.end - event.start) * 0.5:
+            return Event(kind=event.kind, start=left - clip_start, end=right - clip_start)
+    return None
+
+
 def analyze(path,context):
     root=path.parent.parent
     output=root/'transcripts'
@@ -106,7 +119,9 @@ def analyze(path,context):
             'shouting, whispering, laughing, crying, breathy, or staccato (word-by-word deliberate emphasis) '
             'whenever present — do not default to normal if vocal energy or articulation clearly shifts. '
             'Mark uncertainty when modalities disagree or speaker is unknown. '
-            'events are audible breaths, pauses, laughs or sobs with seconds RELATIVE TO THIS AUDIO CLIP. '
+            'For each turn listen for audible breaths before words, hesitations, pauses inside a line, '
+            'laughs or sobs. Return these events with seconds RELATIVE TO THIS AUDIO CLIP. '
+            'Include the pause after a false start. Only include events belonging to this speaker and turn. '
             'Write concise Uzbek performance instructions preserving audible pace, intensity and pauses. '
             'Do not invent events. Clip start on video timeline: '+str(start)+'. '
             'Dialogue: '+json.dumps(group,ensure_ascii=False)},audio_part(audio)]
@@ -129,17 +144,11 @@ def analyze(path,context):
             raise ValueError('Incomplete emotion response')
         text=''.join(p.get('text','') for p in candidate.get('content',{}).get('parts',[]) if not p.get('thought'))
         data=Analysis.model_validate_json(text)
-        max_dur=end-start
+        by_id = {s['id']: s for s in group}
         for perf in data.performances:
-            cleaned_events=[]
-            for ev in perf.events:
-                if ev.start>=start and ev.end<=end+1.0 and max_dur<ev.end:
-                    ev.start=max(0.0,ev.start-start)
-                    ev.end=min(max_dur,ev.end-start)
-                if 0.0<=ev.start<ev.end<=max_dur+2.0:
-                    ev.end=min(max_dur,ev.end)
-                    cleaned_events.append(ev)
-            perf.events=cleaned_events
+            if perf.segmentId in by_id:
+                perf.events = [cue for ev in perf.events
+                               if (cue := _event_in_turn(ev, by_id[perf.segmentId], start))]
         validate_result(data,group,start,end)
         for performance in data.performances:
             item=performance.model_dump()

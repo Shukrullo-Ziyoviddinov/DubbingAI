@@ -50,6 +50,25 @@ def test_time_stretch_preserves_sample_rate_and_adjusts_duration(tmp_path):
     assert 1.85 <= info.duration <= 2.15
 
 
+def test_pause_extension_uses_existing_silence_only(tmp_path):
+    from app.services.synchronization import _restore_pauses
+
+    path = tmp_path / 'line.wav'
+    seg = dict(start=4, end=6)
+    events = [dict(kind='pause', start=4.75, end=5.25)]
+    _write_tone(path, 2)
+    assert _restore_pauses(path, seg, events, 2.5) == 0
+    samples, sr = sf.read(path)
+    samples[22800:25200] = 0
+    sf.write(path, samples, sr)
+    assert _restore_pauses(path, seg, events, 2) == 0
+    assert _restore_pauses(path, seg, events, 2.25) == .25
+    result, _ = sf.read(path)
+    assert len(result) == int(2.25 * sr)
+    np.testing.assert_array_equal(result[:22800], samples[:22800])
+    np.testing.assert_array_equal(result[-22800:], samples[-22800:])
+
+
 def test_align_speech_handles_overlaps_and_tempo(tmp_path):
     (tmp_path / 'input').mkdir()
     video = tmp_path / 'input/video.mp4'
@@ -240,6 +259,36 @@ def test_align_speech_condenses_and_resynthesizes_overlong_segment(tmp_path, mon
     assert calls == ['gemini-3.5-flash-lite', 'gemini-2.5-flash-preview-tts']
     updated = json.loads((tmp_path / 'translated/dialogue_uz.json').read_text(encoding='utf-8'))
     assert updated['segments'][0]['text'] == 'Qisqa gap.'
+    assert updated['segments'][0]['annotatedText'] == 'Qisqa gap.'
+    assert updated['segments'][0]['beforeTimingEdit'].startswith('Bu juda')
+    # Simulate reassembly after QC. Do not repeatedly shorten this same turn.
+    _write_tone(tmp_path / 'tts/seg_01.wav', 3.0)
+    out = align_speech(video, ctx)
+    assert out['condensedCount'] == 0 and len(calls) == 2
+    sync = json.loads((tmp_path / 'sync/manifest.json').read_text(encoding='utf-8'))
+    assert sync['segments'][0]['tempo'] <= 1.10
+    assert sync['segments'][0]['needsReview']
+
+
+def test_sync_uses_real_gap_instead_of_dropping_verb_ending(tmp_path):
+    for folder in ('translated', 'tts', 'frames'):
+        (tmp_path/folder).mkdir()
+    segments = [
+        dict(id='one', start=1.4, end=2.22, text='Ayollar uni yoqtirmaydi.'),
+        dict(id='two', start=3.16, end=5.0, text='Nega?'),
+    ]
+    (tmp_path/'translated/dialogue_uz.json').write_text(json.dumps(dict(segments=segments)))
+    (tmp_path/'frames/manifest.json').write_text(json.dumps(dict(scenes=[dict(start=0,end=3.33)])))
+    items = []
+    for sid, duration in [('one', 1.55), ('two', .6)]:
+        _write_tone(tmp_path/f'tts/{sid}.wav', duration)
+        items.append(dict(segmentId=sid, speakerId='a', status='done', file=f'tts/{sid}.wav'))
+    (tmp_path/'tts/manifest.json').write_text(json.dumps(dict(segments=items)))
+    ctx = SimpleNamespace(doc=dict(durationSeconds=6), report=lambda n:None, check_stop=lambda:None)
+    out = align_speech(tmp_path/'input/video.mp4', ctx)
+    assert out['condensedCount'] == out['stretchedCount'] == out['reviewCount'] == 0
+    synced = json.loads((tmp_path/out['file']).read_text(encoding='utf-8'))['segments']
+    assert synced[0]['alignedEnd'] < synced[1]['alignedStart']
 
 
 def test_sync_endpoints(client):

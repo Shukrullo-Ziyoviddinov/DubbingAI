@@ -10,6 +10,8 @@ from app.utils.file_utils import validate_video
 @pytest.fixture
 def client(monkeypatch):
     monkeypatch.setattr(main, "connect", lambda app: None)
+    # Health and collection dependencies retry independently of the startup hook.
+    monkeypatch.setattr(main.settings, "mongodb_uri", type(main.settings.mongodb_uri)(""))
     monkeypatch.setattr(main.settings, "storage_provider", "local")
     monkeypatch.setattr(main.settings, "admin_password", type(main.settings.admin_password)(""))
     monkeypatch.setattr(main.settings, "api_access_token", type(main.settings.api_access_token)(""))

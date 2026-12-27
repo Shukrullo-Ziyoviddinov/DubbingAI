@@ -19,6 +19,7 @@ import soundfile as sf
 from app.core.config import ROOT, settings
 from app.services.navoiy_runtime import load_navoiy_tts
 from app.services.speaker_detection import read_clip
+from app.services.uzbek_dialogue import APOSTROPHES, TAG, annotated_dialogue
 
 NAVOIY_SAMPLE_RATE = 24000
 REF_SAMPLE_RATE = 16000
@@ -81,6 +82,13 @@ def normalize_uzbek_text(text: str) -> str:
     """Normalize Uzbek text for Navoiy TTS using straight apostrophe (U+0027) matching training corpus."""
     # Preserve CosyVoice2 special tokens [laughter] and [breath]; strip any other bracketed tags.
     text = re.sub(r'\s*\[(?!laughter\]|breath\])[^\]]+\]\s*', ' ', text, flags=re.IGNORECASE)
+    text = text.translate(APOSTROPHES)
+    text = re.sub(r'\s+([,.:;!?…])', r'\1', text)
+    text = re.sub(r'\.{3,}|…+', '...', text)
+    text = re.sub(r'(?<=\d)[, \u00a0](?=\d{3}\b)', '', text)
+    text = re.sub(r'\$\s*(\d+(?:\.\d+)?)', r'\1 dollar', text)
+    text = re.sub(r'(\d+)\s*%', r'\1 foiz', text)
+    text = re.sub(r'[«»“”"]', '', text)
     try:
         import sys
 
@@ -105,6 +113,7 @@ def normalize_uzbek_text(text: str) -> str:
 
 def parse_navoiy_emotion_spans(text: str) -> list[tuple[str, str | None]]:
     """Split annotated Uzbek text into [(sub_text, emotion_tag_or_None), ...], merging tiny fragments."""
+    text = text.translate(APOSTROPHES)
     raw_spans: list[tuple[str, str | None]] = []
     pos = 0
     for m in _TAG_PATTERN.finditer(text):
@@ -558,54 +567,86 @@ def build_navoiy_instruction(
     presets = _load_emotion_presets()
     base_instruct = presets.get('calm', 'Speak in a calm, steady, neutral voice with even pacing and relaxed intonation.')
 
-    if perf:
-        def _as_text(val) -> str:
-            if isinstance(val, list):
-                return ', '.join(str(x).strip().lower() for x in val if str(x).strip())
-            return str(val or '').strip().lower()
-
-        emotion = _as_text(perf.get('emotion'))
-        delivery = _as_text(perf.get('delivery'))
-        pace = _as_text(perf.get('pace'))
-
-        alias_map = {
-            'whispering': 'whispers',
-            'whisper': 'whispers',
-            'shouting': 'angry',
-            'angry': 'angry',
-            'happy': 'happy',
-            'excited': 'excited',
-            'sad': 'sad',
-            'crying': 'sad',
-            'surprised': 'surprised',
-            'fearful': 'scared',
-            'scared': 'scared',
-            'nervous': 'nervous',
-            'warm': 'warm',
-            'gentle': 'gentle',
-            'tired': 'tired',
-            'sighs': 'tired',
-            'sarcasm': 'sarcastic',
-            'sarcastic': 'sarcastic',
-            'mocking': 'sarcastic',
-        }
-        matched = False
-        for token in (delivery, emotion):
-            for part in [p.strip() for p in token.split(',') if p.strip()]:
-                mapped = alias_map.get(part, part)
-                if mapped in presets:
-                    base_instruct = presets[mapped]
-                    matched = True
-                    break
-            if matched:
-                break
-
-    if 'slow pacing' in base_instruct:
-        pace_val = str((perf or {}).get('pace') or '').strip().lower()
-        if pace_val != 'slow':
-            base_instruct = base_instruct.replace('smooth slow pacing', 'natural conversational pacing').replace('slow pacing', 'natural pacing')
+    perf = perf or {}
+    delivery = perf.get('delivery') or []
+    if isinstance(delivery, str):
+        delivery = delivery.split(',')
+    aliases = {
+        'anger': 'angry', 'shouting': 'angry', 'sadness': 'sad', 'crying': 'sad',
+        'surprise': 'surprised', 'excitement': 'excited', 'laughing': 'happy',
+        'fear': 'scared', 'fearful': 'scared', 'whispering': 'whispers',
+        'whisper': 'whispers', 'sarcasm': 'sarcastic', 'mocking': 'sarcastic',
+    }
+    emotion = perf.get('emotion') or 'neutral'
+    if isinstance(emotion, str):
+        emotion = [emotion]
+    for cue in [*delivery, *emotion]:
+        key = str(cue).lower().strip().translate(APOSTROPHES)
+        preset = presets.get(aliases.get(key, key))
+        if preset:
+            base_instruct = preset
+            break
+    if _pace(perf) != 'slow':
+        base_instruct = base_instruct.replace('smooth slow pacing', 'natural conversational pacing')
 
     return base_instruct.strip() + '<|endofprompt|>'
+
+
+def _pace(perf: dict) -> str:
+    return str(perf.get('speed') or perf.get('pace') or 'normal').strip().lower()
+
+
+def prepare_navoiy_text(segment: dict, perf: dict | None) -> str:
+    """Place cues at phrase boundaries in the *current* line, never inside words or tags."""
+    text = annotated_dialogue(segment['text'].strip(), segment.get('annotatedText', ''))
+    start, end = float(segment['start']), float(segment['end'])
+    events = (perf or {}).get('events') or []
+    if not events or end <= start:
+        return text
+    # Match visible words rather than the extra characters in emotion tags.
+    visible = TAG.sub(lambda m: ' ' * len(m[0]), text)
+    words = list(re.finditer(r"\S+", visible))
+    if not words:
+        return text
+    insertions = {}
+    for event in events:
+        a, b = float(event['start']), float(event['end'])
+        if b <= a or b <= start or a >= end:
+            continue
+        ratio = ((a + b) / 2 - start) / (end - start)
+        kind = event.get('kind')
+        if kind == 'pause':
+            # Let the model articulate the hesitation in a single take.
+            if len(words) < 2 or not 0.12 < ratio < 0.88 or b - a < 0.18:
+                continue
+            i = max(1, min(len(words) - 1, round(ratio * len(words))))
+            if any(re.search(r'[.,!?…:;]$', word[0]) for word in words[max(0, i-2):i+1]):
+                continue
+            pos = words[i-1].end()
+            token = '...' if b - a >= 0.4 else ','
+        elif kind in ('breath', 'laugh', 'sob'):
+            cue = '[laughter]' if kind == 'laugh' else '[breath]'
+            if cue in text.lower():
+                continue
+            if ratio <= 0.2:
+                pos, token = words[0].start(), cue + ' '
+            elif ratio >= 0.8:
+                pos, token = words[-1].end(), ' ' + cue
+            elif len(words) > 1:
+                i = min(range(1, len(words)), key=lambda j: (
+                    abs(j / len(words) - ratio) - (0.15 if words[j-1][0][-1] in '.,?!…' else 0)
+                ))
+                pos, token = words[i].start(), cue + ' '
+            else:
+                continue
+        else:
+            continue
+        insertions.setdefault(pos, token)
+        if len(insertions) >= 3:
+            break
+    for pos in sorted(insertions, reverse=True):
+        text = text[:pos] + insertions[pos] + text[pos:]
+    return text
 
 
 def _load_prompt_16k_cached(resolved_path: str, mtime_ns: int, size: int):
@@ -616,10 +657,20 @@ def _load_prompt_16k_cached(resolved_path: str, mtime_ns: int, size: int):
         data = np.mean(data, axis=1)
     if sr != REF_SAMPLE_RATE:
         data = _resample_audio(data, sr, REF_SAMPLE_RATE)
-    # Keep prompt concise (max 5s active speech) without muffling filters.
-    max_samples = REF_SAMPLE_RATE * 5
-    if len(data) > max_samples:
-        data = _trim_silence(data[:max_samples], REF_SAMPLE_RATE)
+    # Cutting a reference mid-vowel can bleed the last sound into every new line.
+    # Prefer a low-energy boundary within the last two seconds of the prompt.
+    hop = REF_SAMPLE_RATE // 100
+    if len(data) > REF_SAMPLE_RATE * 5:
+        windows = data[:500 * hop].reshape(500, hop)
+        power = np.mean(windows ** 2, axis=1)
+        quiet = np.convolve(power, np.ones(6) / 6, mode='valid')
+        end = 300 + int(np.argmin(quiet[300:])) + 4
+        data = data[:end * hop]
+    if not len(data) or not np.isfinite(data).all() or np.max(np.abs(data)) < 0.001:
+        raise ValueError('Navoiy speaker reference contains no usable audio')
+    data = np.pad(data, (0, 12 * hop))
+    fade = min(2 * hop, len(data) - 12 * hop)
+    data[-12 * hop - fade:-12 * hop] *= np.linspace(1.0, 0.0, fade)
     return torch.from_numpy(np.asarray(data, dtype=np.float32)).unsqueeze(0)
 
 
@@ -645,6 +696,8 @@ def _synthesize_single_span(
 ) -> np.ndarray:
     import torch
 
+    chunks = []
+    # CosyVoice yields lazily. The inference context must include iteration.
     with torch.inference_mode():
         if hasattr(model, 'inference_instruct2'):
             try:
@@ -655,21 +708,47 @@ def _synthesize_single_span(
                 outputs = model.inference_instruct2(cleaned, instruction, prompt_16k, stream=False)
         else:
             outputs = model.inference_zero_shot(cleaned, '', prompt_16k, stream=False)
-
-    chunks = []
-    for item in outputs:
-        speech = item.get('tts_speech') if isinstance(item, dict) else item
-        if speech is not None:
-            chunks.append(speech.squeeze().detach().cpu().numpy())
+        for item in outputs:
+            speech = item.get('tts_speech') if isinstance(item, dict) else item
+            if speech is not None:
+                chunks.append(speech.reshape(-1).detach().float().cpu().numpy())
     if not chunks:
-        raise RuntimeError('Navoiy TTS returned empty audio output')
+        return np.empty(0, dtype=np.float32)
     return np.concatenate(chunks, axis=-1).astype(np.float32)
 
 
-def _concat_with_crossfade(parts: list[np.ndarray], sample_rate: int, fade_ms: int = 20) -> np.ndarray:
+def _check_take(samples: np.ndarray, text: str, sr: int) -> tuple[np.ndarray, list[str]]:
+    """Catch silence, implausibly fast speech and long unmarked dropouts before stretching."""
+    if not len(samples) or not np.isfinite(samples).all():
+        return samples, ['invalid_audio']
+    step = max(1, sr // 100)
+    blocks = np.pad(samples, (0, -len(samples) % step)).reshape(-1, step)
+    rms = np.sqrt(np.mean(blocks ** 2, axis=1))
+    active = np.flatnonzero(rms > max(0.0005, float(rms.max()) * 0.008))
+    if not len(active):
+        return samples, ['silent_audio']
+    # Retain quiet consonants, inhalations and the tail of the final syllable.
+    left = max(0, (int(active[0]) - 6) * step)
+    right = (int(active[-1]) + 1 + 10) * step
+    samples = samples[left:right]
+    issues = []
+    if len(rms) > 2 and min(rms[-2:]) > max(0.025, float(rms.max()) * 0.2):
+        issues.append('abrupt_ending')
+    words = TAG.sub('', text)
+    syllables = len(re.findall(r'[aeiou]', words, re.I))
+    if len(samples) / sr < max(0.15, syllables / 9.5):
+        issues.append('speech_too_short')
+    if len(samples) / sr > max(2.5, syllables * 0.55 + 1.5):
+        issues.append('speech_too_long')
+    if len(active) > 1 and np.max(np.diff(active)) > 90 and not re.search(r'\.\.\.|…|\[breath\]|\[laughter\]', text):
+        issues.append('long_internal_gap')
+    return samples, issues
+
+
+def _concat_with_crossfade(parts: list[np.ndarray], sample_rate: int, fade_ms: int = 5) -> np.ndarray:
     if len(parts) == 1:
         return parts[0]
-    gap = np.zeros(int(sample_rate * 0.05), dtype=np.float32)
+    gap = np.zeros(int(sample_rate * 0.08), dtype=np.float32)
     fade_samples = int(sample_rate * fade_ms / 1000)
     smoothed: list[np.ndarray] = []
     for idx, part in enumerate(parts):
@@ -706,39 +785,53 @@ def synthesize_navoiy_segment(
     if not ref_wav.is_file():
         raise ValueError(f'Missing speaker reference clip: {ref_wav}')
 
-    random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
-
     model = load_navoiy_tts()
     prompt_16k = _load_prompt_16k(ref_wav)
-    speed = 1.0
-    if perf:
-        pace = str(perf.get('pace') or '').strip().lower()
-        if pace == 'fast':
-            speed = 1.04
-        elif pace == 'slow':
-            speed = 0.92
+    model_sr = int(getattr(model, 'sample_rate', NAVOIY_SAMPLE_RATE) or NAVOIY_SAMPLE_RATE)
+    speed = {'slow': 0.96, 'fast': 1.03}.get(_pace(perf or {}), 1.0)
+    warnings = []
+    spoken = []
+    retries = 0
 
     span_audios: list[np.ndarray] = []
     used_instructions: list[str] = []
     for sub_text, span_emo in spans:
         cleaned = normalize_uzbek_text(sub_text)
-        if not cleaned:
+        if not TAG.sub('', cleaned).strip():
             continue
-        if cleaned[-1] not in '.!?…':
+        if cleaned[-1] not in '.,:;!?…]':
             cleaned += '.'
         span_perf = {**(perf or {}), 'emotion': span_emo} if span_emo else perf
         instruction = build_navoiy_instruction(span_perf, gender=gender, age_group=age_group)
         used_instructions.append(instruction)
-        span_audios.append(_synthesize_single_span(model, cleaned, instruction, prompt_16k, speed))
+        spoken.append(cleaned)
+        best = None
+        for attempt in range(2):
+            trial_seed = seed + len(span_audios) * 101 + attempt
+            random.seed(trial_seed)
+            torch.manual_seed(trial_seed)
+            take = _synthesize_single_span(model, cleaned, instruction, prompt_16k, speed)
+            take, issues = _check_take(take, cleaned, model_sr)
+            if attempt:
+                retries += 1
+            if 'invalid_audio' in issues or 'silent_audio' in issues:
+                continue
+            if best is None or len(issues) < len(best[1]):
+                best = (take, issues)
+            if not issues:
+                break
+        if best is None:
+            raise RuntimeError('Navoiy TTS produced no usable speech in two takes')
+        span_audios.append(best[0])
+        warnings.extend(best[1])
 
     if not span_audios:
         raise ValueError('Empty text for Navoiy TTS synthesis')
 
-    model_sr = int(getattr(model, 'sample_rate', NAVOIY_SAMPLE_RATE) or NAVOIY_SAMPLE_RATE)
     audio = _concat_with_crossfade(span_audios, model_sr)
+    peak = float(np.max(np.abs(audio)))
+    if peak > 0.96:
+        audio *= 0.96 / peak
     if model_sr != NAVOIY_SAMPLE_RATE:
         audio = _resample_audio(audio, model_sr, NAVOIY_SAMPLE_RATE)
     fade = min(int(0.005 * NAVOIY_SAMPLE_RATE), len(audio) // 4)
@@ -751,9 +844,14 @@ def synthesize_navoiy_segment(
     meta = {
         'sampleRate': NAVOIY_SAMPLE_RATE,
         'channels': 1,
+        'frames': len(audio),
         'durationSeconds': round(duration, 4),
         'provider': 'navoiy',
         'instruction': used_instructions[0],
         'spanCount': len(span_audios),
+        'spokenText': ' '.join(spoken),
+        'speed': speed,
+        'retries': retries,
+        'audioWarnings': sorted(set(warnings)),
     }
     return raw_wav, meta

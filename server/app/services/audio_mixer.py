@@ -140,16 +140,7 @@ def mix_audio(path: Path, context) -> dict:
     bg_mono = bg_data.mean(axis=1)
     bg_rms_db = _rms_db(bg_mono)
 
-    # Apply subtle room reverb only for shouting; keep normal dialogue studio-clean.
-    emotions_path = root / 'transcripts/emotions.json'
-    has_shouting = False
-    if emotions_path.is_file():
-        emotions = json.loads(emotions_path.read_text(encoding='utf-8'))
-        has_shouting = any(
-            'shouting' in (p.get('delivery') or [])
-            for p in emotions.get('performances', [])
-        )
-    reverb_filter = ',aecho=0.8:0.85:18:0.06' if has_shouting else ''
+    # One shout must not add an echo to the entire dialogue track.
 
     context.check_stop()
     context.report(40)
@@ -164,7 +155,7 @@ def mix_audio(path: Path, context) -> dict:
         f'highpass=f=90,'
         f'equalizer=f=3000:t=q:w=1.2:g=1.5,'
         f'acompressor=threshold=-18dB:ratio=2.5:attack=15:release=220:makeup=1.5dB'
-        f'{reverb_filter},asplit=2[dlg_mix][dlg_sc];'
+        f',asplit=2[dlg_mix][dlg_sc];'
         f'[1:a]aresample={bg_sr},aformat=channel_layouts=stereo,volume={bg_trim_db}dB[bg_pre];'
         f'[bg_pre][dlg_sc]sidechaincompress=threshold=0.02:ratio=3.5:attack=40:release=350:level_sc=1[bg_ducked];'
         f'[dlg_mix][bg_ducked]amix=inputs=2:duration=longest:normalize=0,'
@@ -226,7 +217,7 @@ def mix_audio(path: Path, context) -> dict:
         backgroundTrimDb=bg_trim_db,
         dialogueToBackgroundDb=dialogue_to_bg_db,
         balanceStatus='ok' if balance_ok else 'review_recommended',
-        reverbFilter=reverb_filter,
+        reverbFilter='',
         loudnessTargetLufs=-16.0,
         leakageSuppressionApplied=suppressed_count > 0,
         suppressedIntervals=suppressed_count,

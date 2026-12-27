@@ -12,6 +12,12 @@ from app.schemas.job import Job, JobInput
 from app.services import navoiy_runtime, navoiy_tts, quality_control, synchronization, tts, voice_manager
 
 
+def _speech_tensor():
+    import torch
+    # Non-silent, with quiet edges, so the mock represents a valid take.
+    return torch.nn.functional.pad(torch.full((1, 12000), 0.1), (1200, 2400))
+
+
 def _make_wav_bytes(duration_s: float = 0.5, sr: int = 24000) -> bytes:
     samples = (np.sin(2 * np.pi * 220 * np.arange(int(duration_s * sr)) / sr) * 0.2 * 32767).astype('<i2')
     buf = io.BytesIO()
@@ -60,6 +66,68 @@ def test_job_schema_accepts_tts_provider():
     assert job.ttsProvider == 'navoiy'
 
 
+@pytest.mark.parametrize('emotion, preset', [
+    ('anger', 'angry'), ('sadness', 'sad'), ('surprise', 'surprised'),
+    ('fear', 'scared'), ('excitement', 'excited'), ('sarcasm', 'sarcastic'),
+])
+def test_performance_schema_maps_to_real_presets(monkeypatch, emotion, preset):
+    monkeypatch.setattr(navoiy_tts, '_load_emotion_presets', lambda: {preset: 'target'})
+    perf = {'emotion': emotion, 'delivery': ['normal'], 'speed': 'normal'}
+    assert navoiy_tts.build_navoiy_instruction(perf) == 'target<|endofprompt|>'
+
+
+def test_performance_cues_respect_line_and_markup():
+    text = 'Siz meni rostdan sevasizmi?'
+    line = dict(start=30, end=34, text=text, annotatedText=f'[g‘amgin]{text}[/g‘amgin]')
+    perf = dict(events=[
+        dict(kind='breath', start=30, end=30.3),
+        dict(kind='pause', start=31.8, end=32.3),
+        dict(kind='laugh', start=35, end=36),
+    ])
+    result = navoiy_tts.prepare_navoiy_text(line, perf)
+    spans = navoiy_tts.parse_navoiy_emotion_spans(result)
+    assert spans == [('[breath] Siz meni... rostdan sevasizmi?', "g'amgin")]
+    line['annotatedText'] = '[breath] ' + text
+    assert navoiy_tts.prepare_navoiy_text(line, perf).count('[breath]') == 1
+
+
+def test_navoiy_retries_silence_and_respects_speed(tmp_path, monkeypatch):
+    import torch
+
+    ref = tmp_path / 'ref.wav'
+    ref.write_bytes(_make_wav_bytes(2.0, 16000))
+    calls = []
+
+    class Model:
+        def inference_instruct2(self, text, instruction, prompt, **kwargs):
+            assert torch.is_inference_mode_enabled()
+            calls.append((torch.initial_seed(), kwargs['speed']))
+            yield {'tts_speech': torch.zeros((1, 12000)) if len(calls) == 1 else _speech_tensor()}
+
+    monkeypatch.setattr(navoiy_tts, 'load_navoiy_tts', Model)
+    raw, meta = navoiy_tts.synthesize_navoiy_segment('Salom!', ref, {'speed': 'slow'}, seed=10)
+    assert calls == [(10, .96), (11, .96)]
+    assert meta['retries'] == 1 and not meta['audioWarnings']
+    assert sf.info(io.BytesIO(raw)).duration == meta['durationSeconds']
+    monkeypatch.setattr(navoiy_tts, '_synthesize_single_span', lambda *args: np.zeros(24000))
+    with pytest.raises(RuntimeError, match='no usable speech'):
+        navoiy_tts.synthesize_navoiy_segment('Salom!', ref)
+
+
+def test_dropouts_and_unfinished_endings_are_flagged():
+    sound = np.full(6000, .12, dtype=np.float32)
+    broken = np.concatenate([sound, np.zeros(30000), sound])
+    _, warnings = navoiy_tts._check_take(broken, 'Gapiryapman.', 24000)
+    assert {'abrupt_ending', 'long_internal_gap'} <= set(warnings)
+    _, warnings = navoiy_tts._check_take(broken, 'Men... men...', 24000)
+    assert 'long_internal_gap' not in warnings
+
+
+def test_adult_role_does_not_get_child_voice_for_variety():
+    pool = {'a': dict(gender='female', ageGroup='adult'), 'b': dict(gender='female', ageGroup='child')}
+    assert voice_manager._pick_navoiy_voice(pool, {'a'}, 'female', 'unknown') == 'a'
+
+
 def test_voice_manager_assign_navoiy_preserves_gender_and_child_pitch():
     saved = {}
     ctx = SimpleNamespace(
@@ -95,8 +163,7 @@ def test_synthesize_navoiy_zero_gemini_calls_and_caches(tmp_path, monkeypatch):
 
         def inference_instruct2(self, text, instruction, prompt_speech_16k, stream=False):
             calls.append((text, instruction, tuple(prompt_speech_16k.shape)))
-            import torch
-            return [{'tts_speech': torch.zeros((1, 12000), dtype=torch.float32)}]
+            return [{'tts_speech': _speech_tensor()}]
 
     monkeypatch.setattr(navoiy_tts, 'load_navoiy_tts', lambda: FakeModel())
 
@@ -134,6 +201,21 @@ def test_synthesize_navoiy_zero_gemini_calls_and_caches(tmp_path, monkeypatch):
     assert res2['cachedCount'] == 2
     assert len(calls) == 2
     assert len(gemini_calls) == 0
+    # A timing edit can leave old tags on disk. A stale annotatedText must never win.
+    script = root / 'translated/dialogue_uz.json'
+    data = json.loads(script.read_text(encoding='utf-8'))
+    line = data['segments'][0]
+    line['annotatedText'] = line['text']
+    line['text'] = 'Boramiz!'
+    script.write_text(json.dumps(data), encoding='utf-8')
+    assert tts.synthesize(script, ctx)['generatedCount'] == 1
+    assert calls[-1][0] == 'Boramiz!'
+    perf = root / 'transcripts/emotions.json'
+    data = json.loads(perf.read_text(encoding='utf-8'))
+    data['performances'][0]['speed'] = 'slow'
+    perf.write_text(json.dumps(data), encoding='utf-8')
+    assert tts.synthesize(script, ctx)['generatedCount'] == 1
+    assert not gemini_calls
 
 
 def test_qc_repair_and_sync_condense_route_to_navoiy(tmp_path, monkeypatch):
@@ -222,8 +304,7 @@ def test_navoiy_inline_emotion_spans_and_special_tokens(tmp_path, monkeypatch):
 
         def inference_instruct2(self, text, instruction, prompt_speech_16k, stream=False, speed=1.0, text_frontend=False):
             calls.append((text, instruction))
-            import torch
-            return [{'tts_speech': torch.zeros((1, 12000), dtype=torch.float32)}]
+            return [{'tts_speech': _speech_tensor()}]
 
     monkeypatch.setattr(navoiy_tts, 'load_navoiy_tts', lambda: FakeModel())
     wav, meta = navoiy_tts.synthesize_navoiy_segment(

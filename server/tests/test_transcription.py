@@ -33,3 +33,21 @@ def test_timeline_and_silence(tmp_path,monkeypatch):
     assert result['segmentCount']==2 and calls==[2,2]
     assert saved['segments'][1]['start']==2.2
     assert saved['noDialogueIntervals'][-1]=={'start':3.5,'end':6.0}
+
+
+def test_recover_short_question_in_context_only_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(t, 'WINDOW', 3)
+    monkeypatch.setattr(t, 'CONTEXT', 1)
+    (tmp_path/'stems').mkdir()
+    sf.write(tmp_path/'stems/a.wav', np.ones(96000)*.1, 16000)
+    results = iter([
+        response([dict(start=2.1,end=2.5,text='Yo‘q.',language='uz',uncertain=False)]),
+        response([dict(start=.1,end=.5,text='Yo‘q!',language='uz',uncertain=False),
+                  dict(start=.65,end=.95,text='Menmi?',language='uz',uncertain=False)]),
+    ])
+    ctx = SimpleNamespace(results={'separating_dialogue': {'output': {'parts': [{'dialogue': 'a.wav'}]}}},
+                          doc={}, generate=lambda *a, **k: next(results), check_stop=lambda:None, report=lambda n:None)
+    result = t.transcribe(tmp_path/'input/video.mp4',ctx)
+    saved = json.loads((tmp_path/result['file']).read_text(encoding='utf-8'))
+    assert [s['text'] for s in saved['segments']] == ['Yo‘q.', 'Menmi?']
+    assert saved['segments'][1]['uncertain']

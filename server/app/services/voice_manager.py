@@ -94,6 +94,13 @@ def _pick_navoiy_voice(
     else:
         gender_pool = pool
 
+    if age_group != 'child':
+        # A new adult character should not acquire a child's pitch just because
+        # the other voices in the selected pool have already been used.
+        adults = [(vid, info) for vid, info in gender_pool if info.get('ageGroup') != 'child']
+        if adults:
+            gender_pool = adults
+
     age_order = {
         'child': ('child', 'young', 'adult', 'senior', 'unknown'),
         'young': ('young', 'adult', 'child', 'senior', 'unknown'),

@@ -15,6 +15,19 @@ def test_timing_estimate_is_only_advisory():
     with pytest.raises(ValueError):duration_advisory('Salom',0)
 
 
+def test_spoken_predicate_and_markup_stay_in_sync():
+    from app.services.uzbek_dialogue import annotated_dialogue, edit_dialogue
+
+    text = edit_dialogue('Ayollar uni yoqtirmas .', "Women don't like him.")
+    assert text == 'Ayollar uni yoqtirmaydi.'
+    assert annotated_dialogue(text, '[jahldor]Ayollar uni yoqtirmas.[/jahldor]') == text
+    assert edit_dialogue('Balki, u yoqtirmas.') == 'Balki, u yoqtirmas.'
+    assert edit_dialogue('U yoqtirmas?') == 'U yoqtirmas?'
+    assert edit_dialogue('U bunday emas.') == 'U bunday emas.'
+    assert edit_dialogue('Nimadeb o‘ylaysiz ?') == 'Nima deb o‘ylaysiz?'
+    assert edit_dialogue('Bu uyda bo‘yoq yo‘q.') == 'Bu uyda bo‘yoq yo‘q.'
+
+
 def test_two_pass_translation(tmp_path):
     import json
     from types import SimpleNamespace
@@ -36,5 +49,26 @@ def test_two_pass_translation(tmp_path):
     result=translate(tmp_path/'input/video.mp4',ctx)
     saved=json.loads((tmp_path/result['file']).read_text(encoding='utf-8'))
     assert len(calls)==2 and saved['segments'][0]['text']=='Salom, Petra!'
+    for call in calls:
+        prompt = call['contents'][0]['parts'][0]['text']
+        assert 'yoqtirmaydi' in prompt and 'suggestedSyllables' in prompt
+        assert 'maxTargetChars' not in prompt
     assert saved['glossary'][0]['target']=='Petra'
     assert saved['audioTimingVerified'] is False
+
+
+def test_timing_edit_preserves_money_names_questions_and_tone():
+    from app.services.uzbek_dialogue import timing_annotation, timing_edit_allowed
+
+    text = 'Emilian, yuz ming dollar ham kammi?'
+    glossary = [{'target': 'Emilian'}]
+    for rejected in ['Emilian, ming dollar kammi?', 'Yuz ming dollar kammi?',
+                     'Emilian, yuz ming dollar kam.', 'Emilian, yuz ming kammi?']:
+        assert not timing_edit_allowed(text, rejected, glossary)
+    short = 'Emilian, yuz ming dollar kammi?'
+    assert timing_edit_allowed(text, short, glossary)
+    seg = dict(text=text, annotatedText=f'[hayratda]{text}[/hayratda]')
+    assert timing_annotation(seg, short) == f'[hayratda]{short}[/hayratda]'
+    seg['text'] = 'Yangi gap.'
+    assert timing_annotation(seg, short) == short
+    assert timing_edit_allowed('Bu mutlaqo to‘g‘ri emas.', 'Bu to‘g‘ri emas.', [])

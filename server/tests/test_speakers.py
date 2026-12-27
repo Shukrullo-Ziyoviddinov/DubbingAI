@@ -4,6 +4,13 @@ from app.services import speaker_detection
 from app.services.speaker_detection import Diarization, integrate, refine_speakers_acoustically
 
 
+def test_short_pitch_change_does_not_split_same_voice(monkeypatch):
+    turns = [dict(start=0, end=2), dict(start=3, end=4)]
+    monkeypatch.setattr(speaker_detection, '_collect_speaker_audio', lambda f, ts, s: ts)
+    monkeypatch.setattr(speaker_detection, '_extract_speaker_embedding', lambda ts: np.array([1., 0.]))
+    assert speaker_detection._same_voice_across_pitch_change([], turns, 'a', turns[1:])
+
+
 def test_stable_ids_and_uncertainty():
     registry,turns={},[]
     first=Diarization.model_validate(dict(voices=[dict(label='NEW_1',description='Low pitch')],turns=[
