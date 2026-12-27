@@ -22,6 +22,38 @@ Mustaqil o‘zbekcha AI Dubbing tizimi (FastAPI + React + Gemini Free Tier + BS-
 - `API_ACCESS_TOKEN=` (ixtiyoriy: to‘ldirilsa `/api/*` so‘rovlari `X-API-Key` yoki `Authorization: Bearer` talab qiladi)
 - `RATE_LIMIT_PER_MINUTE=120` (IP bo‘yicha daqiqalik so‘rov chegarasi)
 
+## Asl nutqni tekshirish
+
+Yangi transkripsiyada Gemini dastlabki matnni tayyorlaydi. Silero VAD nutq
+oraliqlarini aniqlaydi, Whisper Small esa ajratilgan ovozni lokal ravishda
+so‘zma-so‘z qayta tekshiradi. Bir xil so‘zlarning vaqt belgilari siljigan
+bo‘lsa, tizim ularni ovozga moslaydi. Tushib qolgan gapni qo‘shish uchun
+alohida parchani qayta tinglaganda ham matn mos kelishi kerak. Asl audio
+yo‘li mavjud bo‘lsa, tasdiqlashda shu yo‘l ishlatiladi. Qo‘shimcha
+tekshiruv ovozni tashqi xizmatga yubormaydi.
+
+Yangi kompyuterda `server` papkasidan quyidagi buyruqlarni bajaring.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install openai-whisper==20250625 silero-vad==6.2.0
+.\.venv\Scripts\python.exe install_source_audit.py
+```
+
+`TRANSCRIPT_AUDIT=auto` mahalliy model mavjud bo‘lsa tekshiradi. Model
+topilmasa, `source_audit_unavailable` ogohlantirishi yoziladi. `required`
+model bo‘lmasa ishni to‘xtatadi. `off` qo‘shimcha tekshiruvni o‘chiradi.
+`TRANSCRIPT_WHISPER_PATH` odatda `ai_models/whisper/small.pt` bo‘ladi.
+
+`temp/<jobId>/transcripts/transcript.json` tekshirilgan matnni saqlaydi.
+`source_audit.json` ichidagi `primarySegments` dastlabki matn, `events`
+esa tuzatishlar va tinglab tekshirilishi kerak bo‘lgan joylardir.
+`retimed` vaqti o‘zgargan gapni, `recovered` tiklangan gapni, `restored_name`
+qayta tekshirilgan ismni bildiradi. `uncovered_voice` joyida nafas yoki
+fon ovozi ham bo‘lishi mumkin. Faqat asl trekda qolgan nutq `original_only`
+deb belgilanadi. Bahsli so‘zlar, qayta tiklangan gaplar va ismlar
+`uncertain` bilan ajratiladi. Eski dublyajni faqat qayta ovozlashtirish
+transkripsiyani boshidan ishga tushirmaydi.
+
 ## Navoiy bilan ovozlash
 
 Ovoz generatsiyasi menyusida **Navoiy TTS (Lokal, bepul)** ni tanlang. Ovoz kompyuterda

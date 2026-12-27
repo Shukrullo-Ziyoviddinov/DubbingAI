@@ -11,6 +11,7 @@ from scipy.signal import resample_poly
 from pydantic import BaseModel, Field, ConfigDict
 from app.core.config import settings
 from app.services.gemini_client import response_schema
+from app.services.source_audit import audit_source
 
 WINDOW = 60
 CONTEXT = 2
@@ -75,6 +76,7 @@ def transcribe(path, context):
         raise ValueError('Invalid transcript directory')
     source = context.results['separating_dialogue']['output']
     segments, warnings = [], []
+    stems = []
     boundary_cues = []
     offset = 0.0
     chunk_count = 0
@@ -85,13 +87,14 @@ def transcribe(path, context):
             raise ValueError('Invalid stem filename')
         with sf.SoundFile(root/'stems'/name) as audio:
             duration = audio.frames/audio.samplerate
+            stems.append((root/'stems'/name, offset, duration))
             hop = WINDOW * audio.samplerate
             for start in range(0, audio.frames, hop):
                 if start and CONTEXT and audio.frames - start < audio.samplerate // 20:
                     # The preceding window already includes this fractional tail.
                     break
                 context.check_stop()
-                context.report(int(100*(part_no+start/audio.frames)/len(source['parts'])))
+                context.report(int(65*(part_no+start/audio.frames)/len(source['parts'])))
                 left = max(0,start-CONTEXT*audio.samplerate)
                 right = min(audio.frames,start+hop+CONTEXT*audio.samplerate)
                 audio.seek(left)
@@ -142,16 +145,34 @@ def transcribe(path, context):
     segments.sort(key=lambda s:(s['start'],s['end']))
     unique = []
     for item in segments:
-        if unique and item['text'].casefold().strip() == unique[-1]['text'].casefold().strip() and item['start'] < unique[-1]['end']:
-            continue
+        if unique and item['text'].casefold().strip() == unique[-1]['text'].casefold().strip():
+            intersection = min(item['end'], unique[-1]['end']) - item['start']
+            shorter = min(item['end'] - item['start'], unique[-1]['end'] - unique[-1]['start'])
+            if intersection >= shorter * .6:
+                unique[-1]['end'] = max(unique[-1]['end'], item['end'])
+                continue
         if unique and item['start'] < unique[-1]['end']:
             warnings.append('overlapping_utterances')
-        unique.append(dict(id=f'seg_{len(unique)+1:06d}',**item))
+        unique.append(item)
+    primary = unique
+    unique, audit = audit_source(root, context, stems, primary, offset)
+    event_counts = Counter(event['kind'] for event in audit['events'])
+    if audit['status'] == 'unavailable':
+        warnings.append('source_audit_unavailable')
+    warnings.extend(event_counts)
+    audit['primarySegments'] = primary
+    audit_tmp = target/'source_audit.tmp'
+    audit_tmp.write_text(json.dumps(audit, ensure_ascii=False, indent=2), encoding='utf-8')
+    audit_tmp.replace(target/'source_audit.json')
+    unique.sort(key=lambda s: (s['start'], s['end']))
+    unique = [dict(id=f'seg_{i:06d}', **s) for i, s in enumerate(unique, 1)]
     languages = Counter(s['language'] for s in unique)
     result = dict(language=languages.most_common(1)[0][0] if languages else 'und',
         durationSeconds=round(offset,3),segments=unique,
         noDialogueIntervals=gaps(unique,offset),
         quality=dict(structuralChecksPassed=True,manualReviewRequired=True,
+                     sourceAudit=audit['status'], auditFile='transcripts/source_audit.json',
+                     auditCounts=dict(event_counts),
                      uncertainSegments=sum(s['uncertain'] for s in unique),warnings=sorted(set(warnings))),
         note='Gaps indicate no transcribed speech, not verified acoustic silence.', model=model)
     temporary = target/'transcript.tmp'

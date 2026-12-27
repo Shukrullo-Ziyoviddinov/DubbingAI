@@ -29,6 +29,8 @@ class Settings(BaseSettings):
     gemini_translation_model: str = ""
     gemini_qc_model: str = ""
     gemini_transcription_model: str = ""
+    transcript_audit: Literal["auto", "required", "off"] = "auto"
+    transcript_whisper_path: Path = Path("ai_models/whisper/small.pt")
     gemini_analysis_model: str = ""
     gemini_tts_model: str = ""
     tts_provider: Literal["gemini", "navoiy"] = "gemini"

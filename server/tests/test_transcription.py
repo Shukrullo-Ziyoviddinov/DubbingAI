@@ -6,6 +6,11 @@ import pytest
 from app.services import transcription as t
 
 
+@pytest.fixture(autouse=True)
+def isolate_primary_pass(monkeypatch):
+    monkeypatch.setattr(t.settings, 'transcript_audit', 'off')
+
+
 def response(segments):
     return {'candidates':[{'finishReason':'STOP','content':{'parts':[{'text':json.dumps({'language':'uz','segments':segments})}]}}]}
 

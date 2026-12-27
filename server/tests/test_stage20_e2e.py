@@ -63,6 +63,7 @@ def test_full_17_stage_e2e_pipeline(client, monkeypatch, tmp_path):
     monkeypatch.setattr(settings, 'storage_provider', 'local')
     monkeypatch.setattr(settings, 'gemini_free_project_confirmed', True)
     monkeypatch.setattr(settings, 'gemini_transcription_model', 'gemini-3.5-flash-lite')
+    monkeypatch.setattr(settings, 'transcript_audit', 'off')  # synthetic audio, no local weights required
     monkeypatch.setattr(settings, 'gemini_analysis_model', 'gemini-3.5-flash-lite')
     monkeypatch.setattr(settings, 'gemini_translation_model', 'gemini-3.5-flash-lite')
     monkeypatch.setattr(settings, 'gemini_qc_model', 'gemini-3.5-flash-lite')
