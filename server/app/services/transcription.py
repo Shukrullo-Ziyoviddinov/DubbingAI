@@ -30,6 +30,7 @@ class Transcript(BaseModel):
     model_config = ConfigDict(extra='forbid')
     language: str
     segments: list[Segment] = Field(max_length=500)
+    personNames: list[str] = Field(default_factory=list, max_length=200)
 
 
 def parse_response(response, duration):
@@ -76,6 +77,7 @@ def transcribe(path, context):
         raise ValueError('Invalid transcript directory')
     source = context.results['separating_dialogue']['output']
     segments, warnings = [], []
+    person_names = set()
     stems = []
     boundary_cues = []
     offset = 0.0
@@ -114,6 +116,9 @@ def transcribe(path, context):
                     'the edges. Split on speaker changes. Include the whole final word in each interval. '
                     'Split into short utterances. Numeric start/end are seconds relative to this clip, '
                     'not the whole movie. Mark uncertain words/utterances uncertain=true. '
+                    'In personNames list only personal names explicitly spoken in this clip, copied '
+                    'exactly from the segments without titles. Include standalone names, surnames '
+                    'and nicknames. Never infer a name from the role. Use [] when none are heard. '
                     'language must be a BCP-47 language code, or und if unknown. '
                     f'Language hint: {context.doc.get("sourceLanguage","auto")}. Clip duration: {(right-left)/audio.samplerate:.3f}s.')
                 payload = {'contents':[{'role':'user','parts':[{'text':prompt},
@@ -122,6 +127,9 @@ def transcribe(path, context):
                         'responseJsonSchema':response_schema(Transcript), 'temperature':0}}
                 response = context.generate(root,model,payload,audio_seconds=len(data)/16000)
                 result = parse_response(response,(right-left)/audio.samplerate)
+                for name in result.personNames:
+                    if 2 <= len(name) <= 100 and any(name in s.text for s in result.segments):
+                        person_names.add(name)
                 for seg in result.segments:
                     a,b = left/audio.samplerate+seg.start,left/audio.samplerate+seg.end
                     midpoint = (a+b)/2
@@ -155,7 +163,7 @@ def transcribe(path, context):
             warnings.append('overlapping_utterances')
         unique.append(item)
     primary = unique
-    unique, audit = audit_source(root, context, stems, primary, offset)
+    unique, audit = audit_source(root, context, stems, primary, offset, person_names)
     event_counts = Counter(event['kind'] for event in audit['events'])
     if audit['status'] == 'unavailable':
         warnings.append('source_audit_unavailable')

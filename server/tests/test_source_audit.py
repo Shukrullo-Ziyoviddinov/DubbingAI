@@ -124,6 +124,85 @@ def test_name_requires_established_spelling_and_independent_confirmation():
     assert lines[1]['text'] == 'It was Martin Nelson,'
 
 
+@pytest.mark.parametrize('reference, error, correct', [
+    ('I met Amina.', 'Please call a mina!', 'Please call Amina!'),
+    ('Ali Bek came home.', 'A li Bek, stay.', 'Ali Bek, stay.'),
+    ('Meet Ana Li.', 'I saw an a Li.', 'I saw Ana Li.'),
+    ('We saw José García.', 'Ask jo sé García, please.', 'Ask José García, please.'),
+    ('We called Jean-Luc Martin.', 'Find Jean-Luc mar tin!', 'Find Jean-Luc Martin!'),
+    ('I know Siobhán O’Neil.', 'I called o neil.', 'I called O’Neil.'),
+    ('O‘tkir Karimov keldi.', 'Men o‘ t kir Karimov dedim.', 'Men O‘tkir Karimov dedim.'),
+    ('Это Алина Петрова.', 'Где а лина Петрова?', 'Где Алина Петрова?'),
+    ('I know Ana María López.', 'I saw Ana ma ría López.', 'I saw Ana María López.'),
+    ('Ali Bek came home.', 'I saw a li.', 'I saw Ali.'),
+])
+def test_name_recovery_across_scripts_and_positions(reference, error, correct):
+    # Evidence may occur later in the film. Do not hard-code the cast or order.
+    lines = [line(0, 3, error), line(10, 12, reference)]
+    heard = [phrase(0, 3, correct), phrase(10, 12, reference)]
+    events = []
+    audit._check_names(lines, heard, agreed, events)
+    assert lines[0]['text'] == correct and lines[0]['uncertain']
+    assert lines[1]['text'] == reference
+    assert len(events) == 1 and events[0]['referenceStart'] == 10
+    assert events[0]['before']['text'] == error
+
+
+def test_standalone_name_hint_requires_actual_speech_and_is_local_to_movie():
+    heard = [phrase(0, 2, 'Minji arrived.'), phrase(3, 5, 'Find Minji.')]
+    def verify(hints):
+        lines = [line(0, 2, 'Minji arrived.'), line(3, 5, 'Find min ji.')]
+        names = audit._check_names(lines, heard, agreed, [], hints)
+        return lines[-1]['text'], [n['name'] for n in names]
+    text, names = verify(['Minji', 'Made Up'])
+    assert text == 'Find Minji.' and 'Made Up' not in names
+    assert verify([])[0] == 'Find min ji.'
+    heard[0] = phrase(0, 2, 'Somebody arrived.')
+    assert verify(['Minji'])[0] == 'Find min ji.'
+
+
+@pytest.mark.parametrize('original, heard', [
+    ('I saw Martin Nelson.', 'I saw Marta Nelson.'),
+    ('I saw 20 Nelson.', 'I saw Marta Nelson.'),
+    ('I saw my friend Nelson.', 'I saw Marta Nelson.'),
+    ('I saw my, tea Nelson.', 'I saw Marta Nelson.'),
+    ('I saw dear Marta Nelson.', 'I saw Marta Nelson.'),
+    ('I saw a million dollars.', 'I saw a million dollars.'),
+    ('I saw my tea Nelson today.', 'I saw Marta Nelson yesterday.'),
+])
+def test_protect_distinct_names_numbers_punctuation_and_context(original, heard):
+    lines = [line(0, 2, 'Marta Nelson arrived.'), line(3, 5, original)]
+    readings = [phrase(0, 2, lines[0]['text']), phrase(3, 5, heard)]
+    events = []
+    audit._check_names(lines, readings, agreed, events)
+    assert lines[1]['text'] == original
+    assert not any(e['kind'] == 'restored_name' for e in events)
+
+
+def test_two_similar_names_with_same_local_spelling_are_review_only():
+    source = [line(0, 2, 'Here is Marina Bell.'), line(3, 5, 'Ask Maria Bell.'),
+              line(6, 8, 'Call ma ria Bell.')]
+    readings = [phrase(0, 2, 'Here is Maria Bell.'), phrase(3, 5, 'Ask Maria Bell.'),
+                phrase(6, 8, 'Call Maria Bell.')]
+    events = []
+    audit._check_names(source, readings, agreed, events)
+    assert source[-1]['text'] == 'Call ma ria Bell.' and source[-1]['uncertain']
+    assert events[-1]['reason'] == 'ambiguous_spelling'
+    assert set(events[-1]['candidates']) == {'Marina Bell', 'Maria Bell'}
+
+
+def test_same_name_elsewhere_in_confirmation_or_low_score_is_not_enough():
+    source = [line(0, 2, 'Here is Marta Nelson.'), line(3, 5, 'Tell mar ta Nelson now.')]
+    readings = [phrase(0, 2, source[0]['text']), phrase(3, 5, 'Tell Marta Nelson now.')]
+    for answer in (phrase(3, 5, 'Tell Marta Nelson now.', .2), phrase(3, 5, 'Ask Marta Nelson later.')):
+        def check(_):
+            return audit._phrase(answer['words'], 'en')
+        events = []
+        audit._check_names(source, readings, check, events)
+        assert source[-1]['text'] == 'Tell mar ta Nelson now.'
+        assert events[-1]['reason'] == 'unconfirmed'
+
+
 def test_local_mode_without_weights(tmp_path, monkeypatch):
     monkeypatch.setattr(audit.settings, 'transcript_whisper_path', tmp_path / 'missing.pt')
     monkeypatch.setattr(audit.settings, 'transcript_audit', 'auto')
@@ -174,4 +253,53 @@ def test_local_integration_uses_original_only_for_confirmation(tmp_path, monkeyp
     evidence = json.loads((tmp_path / result['quality']['auditFile']).read_text(encoding='utf8'))
     assert len(evidence['primarySegments']) == 1
     assert evidence['confirmationSource'] == 'original'
+
+
+def test_clip_names_are_checked_across_chunks_without_extra_api_calls(tmp_path, monkeypatch):
+    (tmp_path / 'stems').mkdir()
+    (tmp_path / 'audio/original').mkdir(parents=True)
+    sf.write(tmp_path / 'stems/voice.wav', np.full(128000, .1), 16000)
+    sf.write(tmp_path / 'audio/original/a.wav', np.full(128000, .2), 16000)
+    monkeypatch.setattr(transcription, 'WINDOW', 4)
+    monkeypatch.setattr(transcription, 'CONTEXT', 0)
+    monkeypatch.setattr(audit.settings, 'transcript_audit', 'required')
+    monkeypatch.setattr(audit.settings, 'transcript_whisper_path', tmp_path / 'stems/voice.wav')
+    monkeypatch.setattr(audit, 'find_spec', lambda _: True)
+    calls, checks = [], []
+
+    class Listener:
+        def __init__(self, path):
+            pass
+
+        def regions(self, data, start):
+            return [dict(start=1, end=2), dict(start=5, end=6)]
+
+        def listen(self, data, start, language):
+            if data.mean() > .15:
+                checks.append(start)
+            if start < 3:
+                return [phrase(1, 2, 'Bekzod arrived.')]
+            return [phrase(5, 6, 'Please find Bekzod!')]
+
+    monkeypatch.setattr(audit, 'LocalListener', Listener)
+
+    def generate(root, model, payload, **kw):
+        assert 'personNames' in payload['generationConfig']['responseJsonSchema']['properties']
+        calls.append(kw['audio_seconds'])
+        body = {'language': 'en', 'segments': [line(1, 2, 'Please find bek zod!')]}
+        if len(calls) == 1:
+            body.update(segments=[line(1, 2, 'Bekzod arrived.')], personNames=['Bekzod', 'Phantom'])
+        return {'candidates': [{'finishReason': 'STOP', 'content': {'parts': [{'text': json.dumps(body)}]}}]}
+
+    ctx = SimpleNamespace(results={'separating_dialogue': {'output': {'parts': [{'dialogue': 'voice.wav'}]}},
+                                   'extracting_audio': {'output': {'parts': [{'file': 'a.wav'}]}}},
+                          doc={}, generate=generate, check_stop=lambda: None, report=lambda n: None)
+    result = transcription.transcribe(tmp_path / 'input/video.mp4', ctx)
+    assert calls == [4, 4] and len(checks) == 1 and checks[0] > 4
+    data = json.loads((tmp_path / result['file']).read_text(encoding='utf8'))
+    assert data['segments'][1]['text'] == 'Please find Bekzod!'
+    report = json.loads((tmp_path / result['quality']['auditFile']).read_text(encoding='utf8'))
+    assert report['primarySegments'][1]['text'] == 'Please find bek zod!'
+    assert [n['name'] for n in report['nameCandidates']] == ['Bekzod']
+    assert report['events'][-1]['referenceStart'] == 1
 

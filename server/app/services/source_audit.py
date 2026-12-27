@@ -11,6 +11,7 @@ import unicodedata
 import numpy as np
 
 from app.core.config import ROOT, settings
+from app.services.source_names import check_names as _check_names
 from app.services.speaker_detection import read_clip
 
 
@@ -323,67 +324,7 @@ def _original_files(root, context, stems):
     return originals
 
 
-def _check_names(lines, phrases, confirm, events):
-    """Recover a recurring two-part name misheard as ordinary words before a surname."""
-    # Require one established spelling, two separate mentions in the local audio,
-    # matching context on both sides, and a fresh reading from the original track.
-    pair = re.compile(r"\b[A-Z][a-z]{3,}\s+[A-Z][a-z]{3,}\b")
-    known = {m[0] for line in lines for m in pair.finditer(line['text'])}
-    if not known:
-        return
-
-    def similar(a, b):
-        return SequenceMatcher(None, a.casefold(), b.casefold()).ratio() >= .83
-
-    mentions = []
-    for p in phrases:
-        words = p['words']
-        for idx in range(1, len(words)):
-            name = _phrase(words[idx-1:idx+1], p['language'])
-            if pair.search(name['text']):
-                mentions.append((name, words[:idx-1], _phrase(words, p['language'])))
-    counts = Counter(tuple(tokens(m['text'])) for m, _, _ in mentions)
-    for mention, prefix, full in mentions:
-        heard = tokens(mention['text'])
-        if len(heard) != 2 or counts[tuple(heard)] < 2 or not prefix:
-            continue
-        matches = [n for n in known if all(similar(a, b) for a, b in zip(tokens(n), heard))]
-        if len(matches) != 1:
-            continue
-        spelling = matches[0]
-        for line in lines:
-            if overlap(line, mention) <= .1 or spelling in line['text']:
-                continue
-            # Require an anchored prefix and a matching surname. Never replace
-            # another capitalized name, a number or an ambiguous person.
-            parts = list(re.finditer(r"[^\W_]+", line['text']))
-            leading = tokens(''.join(w['text'] for w in prefix))
-            pos = len(leading)
-            if (not leading or tokens(line['text'])[:pos] != leading
-                    or [w[0].casefold() for w in parts[:pos]] != leading):
-                continue
-            ends = [i for i in range(pos + 1, min(len(parts), pos + 4)) if similar(parts[i][0], heard[1])]
-            if len(ends) != 1:
-                continue
-            end = ends[0]
-            if not all(m[0].isalpha() and m[0].islower() for m in parts[pos:end]):
-                continue
-            # Keep the rest of the sentence in the confirmation clip; cutting at a
-            # comma can make a name sound like a number.
-            second = confirm(full)
-            alternative = tokens(second['text']) if second else []
-            if (len(alternative) < pos + 2 or alternative[:pos] != leading
-                    or not all(similar(a, b) for a, b in zip(alternative[pos:pos+2], heard))):
-                events.append(dict(kind='name_conflict', before=dict(line), candidate=spelling,
-                                   second=second['text'] if second else ''))
-                line['uncertain'] = True
-                continue
-            text = line['text'][:parts[pos].start()] + spelling + line['text'][parts[end].end():]
-            events.append(dict(kind='restored_name', before=dict(line), after=text, second=second['text']))
-            line.update(text=text, uncertain=True)
-
-
-def audit_source(root, context, stems, primary, duration):
+def audit_source(root, context, stems, primary, duration, person_names=()):
     mode = settings.transcript_audit
     path = (ROOT / settings.transcript_whisper_path).resolve()
     if mode == 'off' or duration <= 0:
@@ -458,7 +399,7 @@ def audit_source(root, context, stems, primary, duration):
         merged, changes = reconcile(group, local, spans, confirm, probe)
         output.extend(merged)
         events.extend(changes)
-    _check_names(output, phrases, confirm, events)
+    names = _check_names(output, phrases, confirm, events, person_names)
     for region in original_only:
         if any(overlap(region, line) for line in output):
             continue
@@ -471,5 +412,5 @@ def audit_source(root, context, stems, primary, duration):
     output.sort(key=lambda s: (s['start'], s['end']))
     return output, dict(status='checked', model=path.stem, windows=len(windows),
                         confirmationSource='original' if original else 'dialogue',
-                        speechIntervals=regions, events=events)
+                        speechIntervals=regions, nameCandidates=names, events=events)
 

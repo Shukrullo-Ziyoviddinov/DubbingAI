@@ -54,6 +54,26 @@ deb belgilanadi. Bahsli so‘zlar, qayta tiklangan gaplar va ismlar
 `uncertain` bilan ajratiladi. Eski dublyajni faqat qayta ovozlashtirish
 transkripsiyani boshidan ishga tushirmaydi.
 
+### Qahramonlarning ismlari
+
+Har bir video uchun ism ro‘yxati boshidan tuziladi. Gemini odatdagi
+transkripsiya javobida eshitilgan ismlarni `personNames` maydonida ham
+berishi mumkin. Tizim faqat shu parchadagi matnda uchragan ismlarni
+qabul qiladi. Eski javoblarda bu maydon bo‘lmasa, bosh harflar va
+yonma-yon kelgan ism qismlaridan foydalanadi. Buning uchun qo‘shimcha
+Gemini so‘rovi yuborilmaydi.
+
+Ism, familiya yoki to‘liq ism boshqa replikada ham uchrashi va mahalliy
+tekshiruvda tasdiqlanishi kerak. Tizim gapning qolgan qismi mos kelganda
+shubhali joyni alohida qayta tinglaydi. Bitta ismning bir necha imlosi
+mos kelsa yoki tasdiq yetarli bo‘lmasa, matn saqlanadi. Bir martagina
+aytilgan ismning imlosini bu usul bilan ishonchli aniqlab bo‘lmaydi.
+
+`source_audit.json` faylida `nameCandidates` aniqlangan yozilishlar va
+ularning vaqtini saqlaydi. `restored_name` yozuvidagi `referenceStart`
+qaysi replikaga tayanilganini soniyalarda ko‘rsatadi. `name_conflict`
+yozuvlarida variantlar va o‘zgartirish kiritilmagani sababi beriladi.
+
 ## Navoiy bilan ovozlash
 
 Ovoz generatsiyasi menyusida **Navoiy TTS (Lokal, bepul)** ni tanlang. Ovoz kompyuterda
