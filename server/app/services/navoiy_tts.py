@@ -18,7 +18,10 @@ import soundfile as sf
 
 from app.core.config import ROOT, settings
 from app.services.navoiy_runtime import load_navoiy_tts
-from app.services.speaker_detection import read_clip
+from app.services.pronunciation import pronunciation_text
+from app.services.speaker_detection import _extract_speaker_embedding, read_clip
+from app.services.speech_verification import get_verifier, verifier_identity
+from app.services.take_selection import assess_take
 from app.services.uzbek_dialogue import APOSTROPHES, TAG, annotated_dialogue
 
 NAVOIY_SAMPLE_RATE = 24000
@@ -763,6 +766,18 @@ def _concat_with_crossfade(parts: list[np.ndarray], sample_rate: int, fade_ms: i
     return np.concatenate(smoothed, axis=-1)
 
 
+def _recovery_sentences(text: str) -> list[str]:
+    """One natural sentence boundary for a difficult long line. Never split a clause."""
+    if len(text) < 50:
+        return [text]
+    boundaries = re.finditer(r"(?<=[!?])\s+|(?<=[a-zA-Z]{2}\.)\s+(?=[A-Z])", text)
+    for match in sorted(boundaries, key=lambda m: abs(m.start() - len(text) / 2)):
+        parts = [text[:match.start()], text[match.end():]]
+        if all(len(TAG.sub('', part).split()) >= 3 for part in parts):
+            return parts
+    return [text]
+
+
 def synthesize_navoiy_segment(
     text: str,
     ref_wav: Path,
@@ -770,11 +785,12 @@ def synthesize_navoiy_segment(
     gender: str = 'unknown',
     age_group: str = 'unknown',
     seed: int = 1986,
+    check_stop=None,
 ) -> tuple[bytes, dict]:
     """Synthesize one Uzbek dubbing segment locally using Navoiy TTS (zero Gemini tokens)."""
     import torch
 
-    spans = parse_navoiy_emotion_spans(text)
+    spans = parse_navoiy_emotion_spans(pronunciation_text(text))
     if not spans:
         raise ValueError('Empty text for Navoiy TTS synthesis')
     distinct_emotions = {emo for _, emo in spans if emo}
@@ -785,13 +801,18 @@ def synthesize_navoiy_segment(
     if not ref_wav.is_file():
         raise ValueError(f'Missing speaker reference clip: {ref_wav}')
 
+    identity = verifier_identity()
+    verifier = get_verifier(identity)
     model = load_navoiy_tts()
     prompt_16k = _load_prompt_16k(ref_wav)
+    reference = _extract_speaker_embedding(prompt_16k[0].numpy()) if verifier else None
     model_sr = int(getattr(model, 'sample_rate', NAVOIY_SAMPLE_RATE) or NAVOIY_SAMPLE_RATE)
     speed = {'slow': 0.96, 'fast': 1.03}.get(_pace(perf or {}), 1.0)
     warnings = []
     spoken = []
     retries = 0
+    checks = []
+    span_length = sum(len(TAG.sub('', sub)) for sub, _ in spans)
 
     span_audios: list[np.ndarray] = []
     used_instructions: list[str] = []
@@ -806,24 +827,68 @@ def synthesize_navoiy_segment(
         used_instructions.append(instruction)
         spoken.append(cleaned)
         best = None
-        for attempt in range(2):
+        candidates = []
+        target = (perf or {}).get('targetSeconds', 0) * len(TAG.sub('', sub_text)) / max(1, span_length)
+        source = (perf or {}).get('sourceDelivery', {}) if len(spans) == 1 else {}
+        limit = settings.navoiy_max_takes if verifier else 2
+        for attempt in range(limit):
+            if check_stop:
+                check_stop()
             trial_seed = seed + len(span_audios) * 101 + attempt
             random.seed(trial_seed)
             torch.manual_seed(trial_seed)
-            take = _synthesize_single_span(model, cleaned, instruction, prompt_16k, speed)
+            # Vary sampling, keep the character and acting instruction. Slow down slightly
+            # on the recovery take only if there is room for clearer consonants.
+            trial_speed = speed
+            if attempt >= 2 and best and (not target or len(best[0]) / model_sr < target):
+                trial_speed = round(speed * .96, 4)
+            phrases = [cleaned]
+            if attempt >= 2 and best and best[1]['speech']['unitErrors']:
+                phrases = _recovery_sentences(cleaned)
+            parts = []
+            for phrase in phrases:
+                raw = _synthesize_single_span(model, phrase, instruction, prompt_16k, trial_speed)
+                if len(phrases) > 1:
+                    raw, problems = _check_take(raw, phrase, model_sr)
+                    if problems:
+                        parts = []
+                        break
+                parts.append(raw)
+            take = _concat_with_crossfade(parts, model_sr) if parts else np.empty(0, dtype=np.float32)
             take, issues = _check_take(take, cleaned, model_sr)
             if attempt:
                 retries += 1
             if 'invalid_audio' in issues or 'silent_audio' in issues:
+                candidates.append(dict(seed=trial_seed, audioWarnings=issues))
                 continue
-            if best is None or len(issues) < len(best[1]):
-                best = (take, issues)
-            if not issues:
+            if verifier:
+                samples = _resample_audio(take, model_sr, REF_SAMPLE_RATE)
+                evaluation = assess_take(samples, verifier, cleaned, reference, target, source, issues)
+            else:
+                evaluation = dict(score=-len(issues), audioWarnings=issues, needsReview=False)
+            evaluation.update(seed=trial_seed, speed=trial_speed, phraseCount=len(phrases))
+            candidates.append(evaluation)
+            if best is None or evaluation['score'] > best[1]['score']:
+                best = (take, evaluation)
+            winner = best[1]
+            if winner['audioWarnings'] or winner['needsReview']:
+                continue
+            if not verifier:
+                break
+            if sum('score' in c for c in candidates) < 2:
+                continue
+            speech = winner['speech']
+            if speech['omittedUnits'] or speech['unitErrors'] >= 2:
+                continue
+            if not target or winner['durationSeconds'] <= target * 1.10:
                 break
         if best is None:
-            raise RuntimeError('Navoiy TTS produced no usable speech in two takes')
+            raise RuntimeError(f'Navoiy TTS produced no usable speech in {limit} takes')
         span_audios.append(best[0])
-        warnings.extend(best[1])
+        warnings.extend(best[1]['audioWarnings'])
+        if verifier:
+            checks.append(dict(selectedSeed=best[1]['seed'], candidates=candidates,
+                               needsReview=best[1]['needsReview'], sourceDelivery=source))
 
     if not span_audios:
         raise ValueError('Empty text for Navoiy TTS synthesis')
@@ -850,8 +915,12 @@ def synthesize_navoiy_segment(
         'instruction': used_instructions[0],
         'spanCount': len(span_audios),
         'spokenText': ' '.join(spoken),
+        'scriptText': (perf or {}).get('scriptText', text),
+        'takeRevision': (perf or {}).get('takeRevision', 0),
         'speed': speed,
         'retries': retries,
         'audioWarnings': sorted(set(warnings)),
+        'verification': dict(mode=identity[0], spans=checks,
+                             needsReview=any(c['needsReview'] for c in checks)),
     }
     return raw_wav, meta

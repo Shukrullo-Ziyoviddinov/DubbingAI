@@ -46,6 +46,54 @@ Talaffuzni tekshirish uchun `temp/<jobId>` ichidagi fayllarni solishtiring.
   qancha vaqt qo‘shilganini, `overflowSeconds` esa replikaga ajratilgan vaqtdan qancha
   oshilganini ko‘rsatadi. `needsReview` belgilangan joylarni tinglab tekshiring.
 
+### Navoiy talaffuzini lokal tekshirish
+
+Bu kompyuterda tekshiruvchi `ai_models/uzbek-ctc` papkasiga o‘rnatiladi. Boshqa
+kompyuterga ko‘chirganda `server` ichidan quyidagi buyruqni bajaring.
+
+```powershell
+.\.venv\Scripts\python.exe install_uzbek_verifier.py
+```
+
+Skript [o‘zbekcha Wav2Vec2 modelining](https://huggingface.co/AlexAnoshka/wav2vec2-xls-r-uzbek-cv8)
+belgilangan versiyasini yuklaydi (taxminan 1,26 GB) va fayllarning SHA-256
+qiymatlarini solishtiradi. Mavjud to‘g‘ri fayllar qayta yuklanmaydi.
+Tekshiruv CPU da ishlaydi va internetga ovoz jo‘natmaydi. Loyihaning avvaldan
+mavjud Gemini bosqichlari alohida ishlaydi.
+
+1. Navoiy bir xil qahramon va ijro ko‘rsatmasi bilan kamida ikki variantni sinaydi.
+   Tushib qolgan tovush, shubhali so‘z, uzilish yoki vaqt muammosida qo‘shimcha
+   urinish mumkin. Uzoq replikani qayta o‘qishda ikki tugallangan gap alohida
+   yozilishi mumkin. Har bir variant butun matn bilan solishtiriladi.
+2. Tekshiruvchi avval ovozdan mustaqil matn chiqaradi. Keyin harflar ovozning
+   qaysi qismiga mos tushishini baholaydi. So‘zlarning to‘liqligi, pauza va
+   davomiylik, namuna ovoziga o‘xshashlik, asl ovozdagi ohang va kuch o‘zgarishi
+   tanlovga ta’sir qiladi. Bu baho aktyor mahoratini o‘lchamaydi. Ayniqsa ism,
+   qisqa undov yoki tez gapda nutqni tanish modeli adashishi mumkin.
+3. **Dialoglar** ichida shubhali replikalarni saralab, ularni tinglang.
+   **Yangi ijro uchun belgilash** va keyin **Qayta ovozlashtirish (TTS)** orqali
+   matnni saqlab, yangi variant oling. O‘zgarmagan, avval shu sozlamalarda
+   tayyorlangan replikalar keshdan olinadi. Birinchi yangilashda eski formatdagi
+   ovozlar qayta yaratiladi. Bir necha ijro hisobiga vaqt ko‘proq ketadi.
+
+`pronunciation_uz.json` faylida talaffuzni kiriting. Masalan, `"New York": "Nyu York"`
+faqat ovozga ta’sir qiladi. To‘liq so‘z yoki ibora mos tushishi kerak.
+Qo‘shimchali shakllar kerak bo‘lsa, ularni alohida kiriting. Qiymatga teg
+yoki tinish belgisi qo‘shmang. Bo‘sh lug‘at uchun `{}` ishlating.
+
+| `.env` parametri | Vazifasi |
+| --- | --- |
+| `NAVOIY_VERIFICATION=auto` | Model o‘rnatilganida tekshiradi. Topilmasa hisobotda ogohlantiradi. `required` model bo‘lmasa ishni to‘xtatadi, `off` tekshiruvni o‘chiradi. |
+| `NAVOIY_MAX_TAKES=3` | Bir ijro bo‘lagi uchun 2 dan 5 gacha urinish. Jim yoki buzilgan ovozlar ham hisoblanadi. |
+| `NAVOIY_VERIFIER_DIR=ai_models/uzbek-ctc` | Tekshiruvchi model joylashuvi. |
+| `NAVOIY_LEXICON=pronunciation_uz.json` | Talaffuz lug‘ati. |
+
+`tts/manifest.json` dagi `verification.spans` har bir variant va tanlangan
+`selectedSeed` ni saqlaydi. `speech.errorRate` o‘zbekcha harf birikmalarini
+hisobga olgan matn farqi. `weakLetters` va `omittedUnits` tinglab tekshirish uchun
+taxminlar. `sync/manifest.json` dagi `speechCheck` sezilarli o‘zgarishdan keyingi
+tekshiruv, `qc/report.json` esa yakuniy xulosani beradi.
+
 ## Testlar
 
 ```powershell

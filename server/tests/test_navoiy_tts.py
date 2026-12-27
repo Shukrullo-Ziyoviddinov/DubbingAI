@@ -12,6 +12,12 @@ from app.schemas.job import Job, JobInput
 from app.services import navoiy_runtime, navoiy_tts, quality_control, synchronization, tts, voice_manager
 
 
+@pytest.fixture(autouse=True)
+def isolate_mock_speech(monkeypatch):
+    # The fake waveform has no spoken words. Test verification separately.
+    monkeypatch.setattr(navoiy_tts.settings, 'navoiy_verification', 'off')
+
+
 def _speech_tensor():
     import torch
     # Non-silent, with quiet edges, so the mock represents a valid take.
@@ -216,6 +222,17 @@ def test_synthesize_navoiy_zero_gemini_calls_and_caches(tmp_path, monkeypatch):
     perf.write_text(json.dumps(data), encoding='utf-8')
     assert tts.synthesize(script, ctx)['generatedCount'] == 1
     assert not gemini_calls
+    lexicon = root / 'pronunciation.json'
+    monkeypatch.setattr(navoiy_tts.settings, 'navoiy_lexicon', lexicon)
+    lexicon.write_text(json.dumps({'Boramiz': 'Borammiz'}), encoding='utf8')
+    assert tts.synthesize(script, ctx)['generatedCount'] == 1
+    assert calls[-1][0] == 'Borammiz!'
+    assert json.loads(script.read_text(encoding='utf8'))['segments'][0]['text'] == 'Boramiz!'
+    script_data = json.loads(script.read_text(encoding='utf8'))
+    script_data['segments'][1]['takeRevision'] = 1
+    script.write_text(json.dumps(script_data), encoding='utf8')
+    assert tts.synthesize(script, ctx)['generatedCount'] == 1
+    assert tts.synthesize(script, ctx)['cachedCount'] == 2
 
 
 def test_qc_repair_and_sync_condense_route_to_navoiy(tmp_path, monkeypatch):

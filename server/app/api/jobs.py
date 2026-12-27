@@ -133,6 +133,17 @@ def sync_audio(request: Request, doc=Depends(existing)):
     return FileResponse(path, media_type='audio/wav', filename='dubbed_speech.wav')
 
 
+@router.get('/{job_id}/sync/segments/{segment_id}')
+def synced_dialogue_audio(segment_id: str, request: Request, doc=Depends(existing)):
+    from app.services.tts import SAFE_ID
+    if not SAFE_ID.fullmatch(segment_id):
+        raise HTTPException(422, 'Dialog identifikatori noto‘g‘ri')
+    path = request.app.state.store.path(doc['jobId']) / 'sync/segments' / f'{segment_id}.wav'
+    if doc.get('purgeAt') or path.resolve() != path or not path.is_file():
+        raise HTTPException(404, 'Dialog ovozi topilmadi')
+    return FileResponse(path, media_type='audio/wav', headers={'Cache-Control': 'no-store'})
+
+
 @router.get('/{job_id}/mix')
 def mix_manifest(request: Request, doc=Depends(existing)):
     path = request.app.state.store.path(doc['jobId']) / 'mix/manifest.json'

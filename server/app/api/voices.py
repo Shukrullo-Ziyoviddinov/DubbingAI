@@ -21,6 +21,7 @@ from app.services.navoiy_tts import (
 )
 from app.services.voice_manager import VOICE_STYLES,sample
 from app.services.gemini_client import AIError
+from app.services.take_selection import speech_summary
 
 router=APIRouter(prefix='/api')
 
@@ -205,6 +206,7 @@ def get_sample(voice:str,request:Request,doc=Depends(existing)):
 class DialogueEdit(BaseModel):
     text: str | None = None
     voice: str | None = None
+    newTake: bool = False
 
 
 @router.get('/jobs/{job_id}/dialogue')
@@ -217,11 +219,32 @@ def get_dialogue(request: Request, doc=Depends(existing)):
         return dict(segments=[])
     data = json.loads(dl_path.read_text(encoding='utf-8'))
     assignments = doc.get('voiceAssignments') or {}
+    manifest = root / 'tts' / 'manifest.json'
+    takes = {}
+    synced = {}
+    if doc.get('ttsProvider') == 'navoiy' and manifest.is_file() and manifest.resolve() == manifest:
+        takes = {i['segmentId']: i for i in json.loads(manifest.read_text(encoding='utf-8'))['segments']
+                 if i.get('status') == 'done'}
+        sync_file = root / 'sync' / 'manifest.json'
+        if sync_file.is_file() and sync_file.resolve() == sync_file:
+            synced = {i['segmentId']: i for i in json.loads(sync_file.read_text(encoding='utf-8'))['segments']}
     items = []
     for seg in data.get('segments', []):
         sp_ids = seg.get('speakerIds') or []
         sid = sp_ids[0] if sp_ids else 'UNKNOWN'
         assigned_voice = (assignments.get(sid) or {}).get('voice', '')
+        voice = seg.get('voiceOverride') or assigned_voice
+        take = takes.get(seg.get('id'), {})
+        pending = (seg.get('takeRevision', 0) != take.get('takeRevision', 0)
+                   or bool(take and (take.get('scriptText', seg.get('text')) != seg.get('text')
+                                     or take.get('voice') != voice)))
+        summary = None if pending else speech_summary(take)
+        sync = synced.get(seg['id'], {})
+        use_sync = bool(take.get('cacheKey') and sync.get('sourceKey') == take['cacheKey'])
+        if summary and use_sync and sync.get('speechCheck'):
+            check = sync['speechCheck']
+            if check['needsReview'] or not summary['needsReview']:
+                summary.update(check)
         items.append(
             dict(
                 id=seg.get('id'),
@@ -229,7 +252,11 @@ def get_dialogue(request: Request, doc=Depends(existing)):
                 end=float(seg.get('end', 0.0)),
                 text=seg.get('text', ''),
                 speakerId=sid,
-                voice=seg.get('voiceOverride') or assigned_voice,
+                voice=voice,
+                pendingTake=pending,
+                audioKey=None if pending else take.get('cacheKey'),
+                synced=use_sync,
+                speech=summary,
             )
         )
     return dict(segments=items)
@@ -247,6 +274,8 @@ def edit_dialogue_segment(segment_id: str, body: DialogueEdit, request: Request,
         raise HTTPException(404, 'Tarjima fayli topilmadi')
 
     provider = doc.get('ttsProvider') or 'gemini'
+    if body.newTake and provider != 'navoiy':
+        raise HTTPException(422, 'Yangi ijro faqat Navoiy TTS uchun mavjud')
     if body.voice is not None:
         if provider == 'navoiy':
             if body.voice not in all_navoiy_voices():
@@ -268,6 +297,8 @@ def edit_dialogue_segment(segment_id: str, body: DialogueEdit, request: Request,
         target_seg.pop('annotatedText', None)
     if body.voice is not None:
         target_seg['voiceOverride'] = body.voice
+    if body.newTake:
+        target_seg['takeRevision'] = int(target_seg.get('takeRevision', 0)) + 1
 
     tmp = dl_path.with_suffix('.tmp')
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
@@ -283,4 +314,5 @@ def edit_dialogue_segment(segment_id: str, body: DialogueEdit, request: Request,
         text=target_seg.get('text', ''),
         speakerId=sid,
         voice=target_seg.get('voiceOverride') or assigned_voice,
+        pendingTake=True,
     )

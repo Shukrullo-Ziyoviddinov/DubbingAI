@@ -220,6 +220,32 @@ def test_qc_endpoint(client):
         main.app.state.store.remove(uid)
 
 
+def test_unresolved_local_mismatch_survives_manual_edits_and_qc(tmp_path, monkeypatch):
+    from app.core.config import settings
+    from app.services.pronunciation import compare_text
+    monkeypatch.setattr(settings, 'gemini_qc_model', '')
+    video = _setup_job_dir(tmp_path)
+    path = tmp_path / 'tts/manifest.json'
+    manifest = json.loads(path.read_text(encoding='utf8'))
+    speech = dict(compare_text('Salom', 'salo'), weakLetters=[dict(word='salom', letter='m')])
+    manifest['segments'][0].update(model='navoiy-tts', verification=dict(mode='local', needsReview=True,
+        spans=[dict(selectedSeed=2, candidates=[dict(seed=2, speech=speech)])]))
+    path.write_text(json.dumps(manifest))
+    path = tmp_path / 'translated/dialogue_uz.json'
+    script = json.loads(path.read_text(encoding='utf8'))
+    script['segments'][0]['manualEdited'] = True
+    path.write_text(json.dumps(script))
+    ctx = SimpleNamespace(doc={'ttsProvider': 'navoiy'}, results={}, check_stop=lambda: None,
+                          report=lambda n: None)
+    result = check_quality(video, ctx)
+    assert not result['passed'] and result['repairedCount'] == 0
+    report = json.loads((tmp_path / 'qc/report.json').read_text(encoding='utf8'))
+    assert report['checks']['locallyChecked'] == 1
+    assert report['checks']['pronunciationIssues'] == 1
+    assert report['segments'][0]['speech']['recognized'] == 'salo'
+    assert report['segments'][0]['status'] == 'needs_review'
+
+
 def test_qc_preserves_voice_override(tmp_path):
     video = _setup_job_dir(tmp_path, bg_amp=0.01)
     trans = json.loads((tmp_path / 'translated/dialogue_uz.json').read_text(encoding='utf-8'))

@@ -3,6 +3,43 @@ from app.services.voice_manager import cast, VOICE_PROFILES, VOICE_STYLES
 from test_api import client
 
 
+def test_new_navoiy_take_keeps_script_and_invalidates_only_this_preview(client):
+    import json
+    import main
+    import mongomock
+    db = main.app.state.jobs = mongomock.MongoClient(tz_aware=True).dubbing.jobs
+    uid = client.post('/api/jobs', json={'ttsProvider': 'navoiy'}).json()['jobId']
+    db.update_one({'jobId': uid}, {'$set': {'status': 'ready'}})
+    root = main.app.state.store.path(uid)
+    try:
+        (root / 'translated').mkdir(exist_ok=True)
+        (root / 'tts').mkdir(exist_ok=True)
+        script = root / 'translated/dialogue_uz.json'
+        segments = [dict(id=sid, text='Salom', annotatedText='[xursand]Salom[/xursand]',
+                         voiceOverride='navoiy_female_young') for sid in ('a', 'b')]
+        script.write_text(json.dumps(dict(segments=segments)))
+        items = [dict(segmentId=sid, voice='navoiy_female_young', status='done',
+                      cacheKey='cache', scriptText='Salom') for sid in ('a', 'b')]
+        (root / 'tts/manifest.json').write_text(json.dumps(dict(segments=items)))
+        url = f'/api/jobs/{uid}/dialogue'
+        assert client.get(url).json()['segments'][0]['audioKey'] == 'cache'
+        (root / 'sync/segments').mkdir(parents=True, exist_ok=True)
+        (root / 'sync/segments/a.wav').write_bytes(b'RIFF')
+        (root / 'sync/manifest.json').write_text(json.dumps(dict(segments=[
+            dict(segmentId='a', sourceKey='cache'), dict(segmentId='b', sourceKey='stale')])))
+        assert [s['synced'] for s in client.get(url).json()['segments']] == [True, False]
+        assert client.get(f'/api/jobs/{uid}/sync/segments/a').content == b'RIFF'
+        assert client.get(f'/api/jobs/{uid}/sync/segments/b').status_code == 404
+        assert client.patch(url + '/a', json={'newTake': True}).json()['pendingTake']
+        lines = client.get(url).json()['segments']
+        assert lines[0]['pendingTake'] and lines[0]['audioKey'] is None
+        assert not lines[1]['pendingTake'] and lines[1]['audioKey'] == 'cache'
+        segments[0]['takeRevision'] = 1
+        assert json.loads(script.read_text())['segments'] == segments
+    finally:
+        main.app.state.store.remove(uid)
+
+
 def test_gender_and_age_casting():
     people = [
         dict(id='SPEAKER_01', gender='female', ageGroup='child', description='bright'),

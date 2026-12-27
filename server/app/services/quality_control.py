@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.core.config import settings
 from app.services.gemini_client import response_schema
 from app.services.synchronization import MAX_NATURAL_TEMPO, time_stretch
+from app.services.take_selection import speech_summary, worse_replacement
 from app.services.tts import build_tts_payload, decode_tts_audio, navoiy_request, update_take
 
 
@@ -163,17 +164,23 @@ def _repair_segment(root: Path, context, seg: dict, perf: dict | None, voice: st
     provider = context.doc.get('ttsProvider') or settings.tts_provider
     key = None
     if provider == 'navoiy' or model == 'navoiy-tts':
-        from app.services.navoiy_tts import extract_speaker_references, synthesize_navoiy_segment
+        from app.services.navoiy_tts import _dialogue_stem_files, extract_speaker_references, synthesize_navoiy_segment
 
         refs = extract_speaker_references(root)
         sp_id = (seg.get('speakerIds') or ['UNKNOWN'])[0]
         assigned = {'gender': gender, 'ageGroup': age_group}
-        request, key = navoiy_request(seg, perf, voice, sp_id, refs, assigned)
+        request, key = navoiy_request(seg, perf, voice, sp_id, refs, assigned, stems=_dialogue_stem_files(root))
         # Replaying a deterministic failed take with the same seed is not a repair.
         request['seed'] += 17
         raw_wav, meta = synthesize_navoiy_segment(**request)
-        if meta.get('audioWarnings'):
+        if meta.get('audioWarnings') or (meta.get('verification') or {}).get('needsReview'):
             return False
+        manifest = root / 'tts/manifest.json'
+        if manifest.is_file() and 'stale_voice_assignment' not in issues:
+            takes = json.loads(manifest.read_text(encoding='utf-8'))['segments']
+            old = next((item for item in takes if item['segmentId'] == sid), {})
+            if worse_replacement(old, meta):
+                return False
     else:
         payload, _ = build_tts_payload(seg, perf, voice, model, age_group=age_group)
         if '3.' not in model:
@@ -385,6 +392,29 @@ def check_quality(path: Path, context) -> dict:
                     record['status'] = 'needs_review'
                     record['issues'].append('repair_needs_review')
 
+    # Report only the final selected takes, including those replaced by QC or timing edits.
+    if repaired_count:
+        tts_by_id = {item['segmentId']: item for item in
+                     json.loads(tts_manifest_path.read_text(encoding='utf-8'))['segments']}
+    for record in segment_reports:
+        summary = speech_summary(tts_by_id.get(record['segmentId'], {}))
+        if not summary:
+            continue
+        record['speech'] = summary
+        sync_check = (sync_by_id.get(record['segmentId']) or {}).get('speechCheck')
+        if sync_check:
+            record['syncSpeech'] = sync_check
+            if sync_check['needsReview']:
+                record['issues'].append('check_synced_pronunciation')
+        if summary['needsReview'] or (sync_check and sync_check['needsReview']):
+            if 'pronunciation_issue' not in record['issues']:
+                pronunciation_issue_count += 1
+            record['issues'].append('check_uzbek_pronunciation')
+            record['status'] = 'needs_review'
+        elif summary['mode'] == 'unavailable':
+            record['issues'].append('uzbek_verifier_unavailable')
+            record['status'] = 'needs_review'
+
     passed_count = sum(1 for r in segment_reports if r['status'] == 'pass')
     review_count = sum(1 for r in segment_reports if r['status'] == 'needs_review')
     mix_ok = not mix_manifest.get('clippingDetected', False) and mix_manifest.get('balanceStatus') == 'ok'
@@ -402,6 +432,7 @@ def check_quality(path: Path, context) -> dict:
             translationIssues=translation_issue_count,
             voiceMismatches=voice_mismatch_count,
             pronunciationIssues=pronunciation_issue_count,
+            locallyChecked=sum(1 for r in segment_reports if r.get('speech', {}).get('mode') == 'local'),
             emotionMismatches=emotion_mismatch_count,
             syncIssues=sync_issue_count,
             originalLeakageWarnings=len(leakage_ids),

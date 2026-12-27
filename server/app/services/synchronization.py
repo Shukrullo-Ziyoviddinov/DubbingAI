@@ -122,7 +122,7 @@ def _trim_edge_silence(wav_path: Path) -> None:
     active = np.where(np.abs(data) > 0.005)[0]
     if not len(active):
         return
-    pad = int(round(0.015 * sr))
+    pad = int(round(0.060 * sr))
     start = max(0, int(active[0]) - pad)
     if start > 0:
         tmp = wav_path.with_suffix('.trim.wav')
@@ -296,10 +296,13 @@ def _condense_and_resynthesize(
         voice, assigned, provider=eff_provider, is_override=bool(seg.get('voiceOverride'))
     )
     if eff_provider == 'navoiy':
-        from app.services.navoiy_tts import extract_speaker_references, synthesize_navoiy_segment
+        from app.services.navoiy_tts import _dialogue_stem_files, extract_speaker_references, synthesize_navoiy_segment
 
-        request, key = navoiy_request(updated_seg, perf, voice, speaker_id, extract_speaker_references(root), assigned)
+        request, key = navoiy_request(updated_seg, perf, voice, speaker_id, extract_speaker_references(root),
+                                      assigned, stems=_dialogue_stem_files(root))
         raw_wav, meta = synthesize_navoiy_segment(**request)
+        if (meta.get('verification') or {}).get('needsReview'):
+            return wav_path, old_duration, current, False
     else:
         tts_payload, _ = build_tts_payload(updated_seg, perf, voice, model_tts, age_group=age_group)
         tts_resp = context.generate(root, model_tts, tts_payload)
@@ -310,6 +313,7 @@ def _condense_and_resynthesize(
     tmp_wav.write_bytes(raw_wav)
     tmp_wav.replace(wav_path)
     update_take(root, seg_id, voice, key, meta)
+    tts_item.update(meta, cacheKey=key)
     return wav_path, float(meta['durationSeconds']), updated_seg['text'], True
 
 
@@ -422,7 +426,7 @@ def align_speech(path: Path, context) -> dict:
         regenerated = False
         used_text = seg['text']
 
-        if (not seg.get('manualEdited') and not seg.get('timingEdited')
+        if (not seg.get('manualEdited') and not seg.get('timingEdited') and not seg.get('takeRevision')
                 and len(used_text.split()) >= 5 and tts_duration > slot_duration * 1.25
                 and tts_duration - slot_duration >= 0.70):
             neighbors = [{'original': other.get('originalText', ''), 'uz': other['text']}
@@ -462,6 +466,11 @@ def align_speech(path: Path, context) -> dict:
         perf = emotions_by_id.get(seg_id) or {}
         added_pause = _restore_pauses(out_wav, seg, perf.get('events', []), slot_duration)
         aligned_duration = float(sf.info(out_wav).duration)
+        speech_check = None
+        if (tts_item.get('verification') or {}).get('mode') == 'local' and (
+                tempo > 1.01 or abs(pitch_semitones) >= .1 or added_pause or aligned_duration < tts_duration - .06):
+            from app.services.speech_verification import check_sync_audio
+            speech_check = check_sync_audio(out_wav, tts_item)
 
         aligned_end = round(aligned_start + aligned_duration, 3)
         needs_review = (aligned_end > deadline + 0.08 or aligned_start > orig_start + 0.25
@@ -494,6 +503,8 @@ def align_speech(path: Path, context) -> dict:
                 acousticOnsetRefined=onset_refined,
                 preservedPauses=pause_count,
                 addedPauseSeconds=added_pause,
+                speechCheck=speech_check,
+                sourceKey=tts_item.get('cacheKey'),
                 needsReview=needs_review,
                 file=f'sync/segments/{seg_id}.wav',
             )

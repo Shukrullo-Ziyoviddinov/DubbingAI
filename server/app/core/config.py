@@ -35,6 +35,10 @@ class Settings(BaseSettings):
     navoiy_model_dir: Path = Path("ai_models/navoiy-tts")
     navoiy_base_model_dir: Path = Path("ai_models/CosyVoice2-0.5B")
     navoiy_cosyvoice_dir: Path = Path("ai_models/CosyVoice")
+    navoiy_verification: Literal["auto", "required", "off"] = "auto"
+    navoiy_verifier_dir: Path = Path("ai_models/uzbek-ctc")
+    navoiy_lexicon: Path = Path("pronunciation_uz.json")
+    navoiy_max_takes: int = Field(3, ge=2, le=5)
     audio_device: Literal["auto", "cpu", "cuda"] = "auto"
     audio_separator_provider: str = "local"
     audio_separator_model: str = ""

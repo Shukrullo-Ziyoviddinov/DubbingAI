@@ -41,8 +41,12 @@ export default function DubbingPage() {
   const [selection, setSelection] = useState(null)
   const [voiceCatalog, setVoiceCatalog] = useState([])
   const [voiceBusy, setVoiceBusy] = useState(false)
-  const [voiceChanged, setVoiceChanged] = useState(false)
-  const [dialogueLines, setDialogueLines] = useState([])
+  const [dialogue, setDialogue] = useState(null)
+  const dialogueLines = dialogue && dialogue.jobId === job?.jobId ? dialogue.lines : []
+  const voiceChanged = dialogueLines.some(line => line.pendingTake)
+  const [dialogueError, setDialogueError] = useState('')
+  const [reviewOnly, setReviewOnly] = useState(false)
+  const flagged = dialogueLines.filter(line => line.speech?.needsReview)
   const activeProvider = job?.ttsProvider ?? ttsProvider
   useEffect(() => {
     let mounted = true
@@ -52,24 +56,29 @@ export default function DubbingPage() {
     return () => { mounted = false }
   }, [activeProvider])
 
+  const dialogueReady = !!job?.translation && !job?.purgeAt && ['ready','failed','cancelled'].includes(job?.status)
   useEffect(() => {
-    if (!job?.jobId || !job?.translation || job?.purgeAt) return
+    if (!job?.jobId || !dialogueReady) return
     let mounted = true
     api(`jobs/${job.jobId}/dialogue`).then(res => {
-      if (mounted) setDialogueLines(res.segments || [])
-    }).catch(() => {})
+      if (mounted) {
+        setDialogue({jobId:job.jobId, lines:res.segments || []})
+        setDialogueError('')
+        setReviewOnly(false)
+      }
+    }).catch(() => { if (mounted) setDialogueError('Dialoglar yuklanmadi. Sahifani yangilang.') })
     return () => { mounted = false }
-  }, [job?.jobId, job?.translation, job?.purgeAt])
+  }, [job?.jobId, dialogueReady])
 
   async function updateDialogueLine(segId, patch) {
     if (!job || voiceBusy) return
     setVoiceBusy(true)
+    setDialogueError('')
     try {
       const updated = await api(`jobs/${job.jobId}/dialogue/${encodeURIComponent(segId)}`, 'PATCH', patch)
-      setDialogueLines(prev => prev.map(s => (s.id === segId ? updated : s)))
-      setVoiceChanged(true)
-    } catch {
-      // ignore transient error
+      setDialogue(prev => ({...prev, lines:prev.lines.map(s => (s.id === segId ? updated : s))}))
+    } catch (err) {
+      setDialogueError(err.message || 'O‘zgarish saqlanmadi.')
     } finally {
       setVoiceBusy(false)
     }
@@ -169,11 +178,18 @@ export default function DubbingPage() {
             canStart && <button disabled={busy || !ready} onClick={()=>action(track == null ? 'start' : 'start?track='+track)}>
               {job.status === 'failed' || job.status === 'cancelled' ? 'Qayta urinish' : 'Dublaj qilish'}
             </button>}
-          {done && dialogueLines.length > 0 && !job?.purgeAt && (
+          {dialogueReady && dialogueError && <p role="alert">{dialogueError}</p>}
+          {dialogueReady && dialogueLines.length > 0 && (
             <div className="track" style={{marginTop:12}}>
               <b style={{display:'block', marginBottom:8}}>Dialoglar ({dialogueLines.length} ta gap)</b>
+              {flagged.length > 0 && <label className="take-filter">
+                <input type="checkbox" checked={reviewOnly} onChange={e=>setReviewOnly(e.target.checked)} />
+                Faqat talaffuzi shubhali gaplar ({flagged.length})
+              </label>}
+              {dialogueLines.some(seg => seg.speech?.mode === 'unavailable') &&
+                <p role="alert">Lokal nutqni tanish modeli topilmadi. Talaffuz tekshirilmadi.</p>}
               <div style={{maxHeight:320, overflowY:'auto', display:'grid', gap:8, paddingRight:4}}>
-                {dialogueLines.map(seg => (
+                {(reviewOnly && flagged.length ? flagged : dialogueLines).map(seg => (
                   <div key={seg.id} style={{border:'1px solid #e2e8f0', borderRadius:10, padding:8, display:'grid', gap:6, background:'#fff'}}>
                     <div style={{display:'flex', justifyContent:'space-between', alignItems:'center', gap:8, fontSize:12, color:'#475569'}}>
                       <span>{fmtTime(seg.start)} – {fmtTime(seg.end)}</span>
@@ -189,6 +205,8 @@ export default function DubbingPage() {
                       </select>
                     </div>
                     <input
+                      key={seg.text}
+                      aria-label={fmtTime(seg.start) + ' dagi dialog'}
                       type="text"
                       disabled={busy || active || voiceBusy}
                       defaultValue={seg.text}
@@ -203,12 +221,30 @@ export default function DubbingPage() {
                       }}
                       style={{margin:0, padding:'6px 8px', fontSize:13}}
                     />
+                    {activeProvider === 'navoiy' && (seg.pendingTake
+                      ? <span className="take-pending">Qayta ovozlashtirish uchun belgilandi</span>
+                      : seg.audioKey && <details className={'take-info' + (seg.speech?.needsReview ? ' review' : '')}>
+                        <summary>{seg.speech?.needsReview ? 'Talaffuzni tinglab tekshiring' : 'Ijroni tinglash'}
+                          {seg.speech?.takes > 0 && ' · ' + seg.speech.takes + ' ta urinish'}
+                        </summary>
+                        <audio controls preload="none" aria-label={fmtTime(seg.start) + ' dagi ijro'}
+                          src={API_BASE + '/api/jobs/' + job.jobId + (seg.synced ? '/sync/segments/' : '/tts/') + encodeURIComponent(seg.id) + '?v=' + seg.audioKey} />
+                        {seg.speech?.mode === 'local' && <>
+                          <p><b>Model eshitgan gap</b> — {seg.speech.recognized || 'Nutq tanilmadi'}</p>
+                          {seg.speech.missingWords?.length > 0 &&
+                            <p>Tushib qolgan bo‘lishi mumkin — {seg.speech.missingWords.join(', ')}</p>}
+                          {seg.speech.omittedUnits?.length > 0 &&
+                            <p>Tekshiriladigan tovushlar — {seg.speech.omittedUnits.map(x => x.word + ' (' + x.unit + ')').join(', ')}</p>}
+                        </>}
+                        <button type="button" disabled={busy || voiceBusy}
+                          onClick={()=>updateDialogueLine(seg.id, {newTake:true})}>Yangi ijro uchun belgilash</button>
+                      </details>)}
                   </div>
                 ))}
               </div>
             </div>
           )}
-          {done && (job.status === 'failed' || voiceChanged) && job.translation && <button className="remove" disabled={busy || !ready || voiceBusy} onClick={()=>{setVoiceChanged(false);action('tts/retry')}}>
+          {dialogueReady && (job.status === 'failed' || voiceChanged) && <button className="remove" disabled={busy || !ready || voiceBusy} onClick={()=>action('tts/retry')}>
             Qayta ovozlashtirish (TTS)
           </button>}
           {job && !busy && !active && <button className="remove" onClick={()=>{setFile(null);remove()}}>Vazifa va fayllarni o‘chirish</button>}

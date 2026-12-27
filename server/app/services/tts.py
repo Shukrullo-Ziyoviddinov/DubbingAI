@@ -275,18 +275,36 @@ def _write_manifest(output_dir: Path, payload: dict) -> None:
     tmp.replace(output_dir / 'manifest.json')
 
 
-def navoiy_request(segment, perf, voice, speaker_id, refs, assigned):
+def navoiy_request(segment, perf, voice, speaker_id, refs, assigned, *, stems=None):
     """Build identical performance input and cache identity for all synthesis paths."""
     from app.services.navoiy_tts import prepare_navoiy_text, resolve_navoiy_reference
+    from app.services.pronunciation import pronunciation_text
+    from app.services.speaker_detection import read_clip
+    from app.services.speech_verification import verifier_identity
+    from app.services.take_selection import delivery_features
 
     ref, seed = resolve_navoiy_reference(voice, speaker_id, refs)
+    seed += 1009 * int(segment.get('takeRevision', 0))
     gender, age, _ = resolve_voice_attributes(
         voice, assigned, provider='navoiy', is_override=bool(segment.get('voiceOverride'))
     )
     text = prepare_navoiy_text(segment, perf)
-    config = dict(version=3, speaker=speaker_id, seed=seed, gender=gender, age=age,
+    verification = verifier_identity()
+    source = {}
+    start, end = float(segment['start']), float(segment['end'])
+    if stems and verification[0] == 'local' and end > start:
+        try:
+            source = delivery_features(read_clip(stems, start, end))
+        except (ValueError, OSError):
+            pass  # A segment outside the dialogue stem has no delivery reference.
+    perf = dict(perf or {}, targetSeconds=round(end - start, 4), sourceDelivery=source,
+                scriptText=segment['text'], takeRevision=segment.get('takeRevision', 0))
+    config = dict(version=4, speaker=speaker_id, seed=seed, gender=gender, age=age,
+                  verification=verification, maxTakes=settings.navoiy_max_takes,
+                  pronunciation=pronunciation_text(text),
                   reference=hashlib.sha256(ref.read_bytes()).hexdigest(),
-                  performance={k: (perf or {}).get(k) for k in ('emotion', 'delivery', 'speed', 'pace')})
+                  performance={k: perf.get(k) for k in ('emotion', 'delivery', 'speed', 'pace',
+                                                       'targetSeconds', 'sourceDelivery')})
     key = _cache_key('navoiy-tts', voice, segment['text'], text, config, provider='navoiy')
     return dict(text=text, ref_wav=ref, perf=perf, gender=gender, age_group=age, seed=seed), key
 
@@ -307,6 +325,7 @@ def update_take(root, sid, voice, key, meta):
 
 def synthesize(path: Path, context) -> dict:
     """Synthesize dialogue with the provider selected for this job."""
+    from app.workers.pipeline import Paused
     root = path.parent.parent
     translation_path = root / 'translated/dialogue_uz.json'
     if not translation_path.is_file():
@@ -339,9 +358,12 @@ def synthesize(path: Path, context) -> dict:
     default_model = 'navoiy-tts' if provider == 'navoiy' else settings.gemini_tts_model
     navoiy_refs = None
     if provider == 'navoiy':
-        from app.services.navoiy_tts import extract_speaker_references, synthesize_navoiy_segment
+        from app.services.navoiy_tts import _dialogue_stem_files, extract_speaker_references, synthesize_navoiy_segment
+        from app.services.speech_verification import get_verifier, verifier_identity
 
         navoiy_refs = extract_speaker_references(root)
+        stems = _dialogue_stem_files(root)
+        get_verifier(verifier_identity())  # Fail once, before synthesis, for broken installations.
     results = []
     cached_hits = 0
     generated_count = 0
@@ -361,7 +383,7 @@ def synthesize(path: Path, context) -> dict:
         if provider == 'navoiy':
             model = 'navoiy-tts'
             voice = voice or assigned.get('voice') or 'navoiy_clone'
-            request, key = navoiy_request(seg, perf, voice, speaker_id, navoiy_refs, assigned)
+            request, key = navoiy_request(seg, perf, voice, speaker_id, navoiy_refs, assigned, stems=stems)
         else:
             gender, age_group, _ = resolve_voice_attributes(voice, assigned, provider='gemini', is_override=is_override)
             payload, prompt = build_tts_payload(seg, perf, voice, model, age_group=age_group)
@@ -381,7 +403,7 @@ def synthesize(path: Path, context) -> dict:
 
         try:
             if provider == 'navoiy':
-                raw_wav, meta = synthesize_navoiy_segment(**request)
+                raw_wav, meta = synthesize_navoiy_segment(**request, check_stop=context.check_stop)
             else:
                 response = context.generate(root, model, payload)
                 raw_wav, meta = decode_tts_audio(response)
@@ -401,6 +423,8 @@ def synthesize(path: Path, context) -> dict:
                 **meta,
             ))
             _write_manifest(output_dir, dict(provider=provider, model=default_model, segments=results))
+        except Paused:
+            raise
         except AIError as exc:
             failed_count += 1
             results.append(dict(
