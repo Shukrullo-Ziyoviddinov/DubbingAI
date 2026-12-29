@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.core.config import settings
 from app.services.gemini_client import AIError, response_schema
 from app.schemas.translation import duration_advisory
-from app.services.tts import SAFE_ID, build_tts_payload, decode_tts_audio, navoiy_request, update_take
+from app.services.tts import SAFE_ID, prepare_take, update_take
 from app.services.uzbek_dialogue import (
     DIALOGUE_DIRECTION, edit_dialogue, speech_deadline, timing_annotation, timing_edit_allowed,
 )
@@ -171,7 +171,8 @@ def _restore_pauses(path: Path, seg: dict, events: list[dict], available: float)
     return round(sum(extra for _, extra in additions) / sr, 3)
 
 
-def time_stretch(source: Path, destination: Path, tempo: float, pitch_semitones: float = 0.0) -> None:
+def time_stretch(source: Path, destination: Path, tempo: float, pitch_semitones: float = 0.0,
+                 *, atempo_only=False) -> None:
     """Stretch audio tempo while preserving (or shifting for child age) pitch via FFmpeg."""
     if abs(tempo - 1.0) < 0.01 and abs(pitch_semitones) < 0.1:
         data, sr = sf.read(source, dtype='float32')
@@ -182,7 +183,7 @@ def time_stretch(source: Path, destination: Path, tempo: float, pitch_semitones:
 
     tmp = destination.with_suffix('.tmp.wav')
     pitch_factor = 2.0 ** (pitch_semitones / 12.0)
-    filters = [f'rubberband=tempo={tempo:.6f}:pitch={pitch_factor:.6f}']
+    filters = [] if atempo_only else [f'rubberband=tempo={tempo:.6f}:pitch={pitch_factor:.6f}']
     if abs(pitch_semitones) < 0.1:
         filters.append(_atempo_chain(tempo))
     for filt in filters:
@@ -211,6 +212,32 @@ def time_stretch(source: Path, destination: Path, tempo: float, pitch_semitones:
             if tmp.exists():
                 tmp.unlink(missing_ok=True)
     raise RuntimeError(f'FFmpeg time-stretch failed for {source.name}')
+
+
+def _try_alternate_tempo(src, dest, tempo, item, check, duration, slot):
+    """If stretching blurred a consonant, compare a second render at the same tempo."""
+    from app.services.speech_verification import check_sync_audio
+
+    alternative = dest.with_suffix('.alternate.wav')
+    try:
+        try:
+            time_stretch(src, alternative, tempo, atempo_only=True)
+        except (OSError, RuntimeError):
+            return check, duration
+        _trim_edge_silence(alternative)
+        seconds = float(sf.info(alternative).duration)
+        if seconds > max(duration, slot) + .025 or seconds < duration - .06:
+            return check, duration
+        other = check_sync_audio(alternative, item)
+        if (other and other['aligned'] and other['recognized']
+                and len(other['letterIssues']) < len(check['letterIssues'])
+                and len(other['missingWords']) <= len(check['missingWords'])
+                and other['unitErrors'] < check['unitErrors']):
+            alternative.replace(dest)
+            return dict(other, alternateTempo=True), seconds
+        return check, duration
+    finally:
+        alternative.unlink(missing_ok=True)
 
 
 def _condense_and_resynthesize(
@@ -287,27 +314,20 @@ def _condense_and_resynthesize(
         return wav_path, old_duration, current, False
 
     updated_seg = {**seg, 'text': short, 'annotatedText': timing_annotation(seg, short)}
-    key = None
     speaker_id = tts_item.get('speakerId', 'UNKNOWN')
     assigned = (context.doc.get('voiceAssignments') or {}).get(speaker_id) or {}
-    provider = context.doc.get('ttsProvider') or settings.tts_provider
-    eff_provider = 'navoiy' if (provider == 'navoiy' or model_tts == 'navoiy-tts') else 'gemini'
-    gender, age_group, _ = resolve_voice_attributes(
-        voice, assigned, provider=eff_provider, is_override=bool(seg.get('voiceOverride'))
-    )
-    if eff_provider == 'navoiy':
-        from app.services.navoiy_tts import _dialogue_stem_files, extract_speaker_references, synthesize_navoiy_segment
-
-        request, key = navoiy_request(updated_seg, perf, voice, speaker_id, extract_speaker_references(root),
-                                      assigned, stems=_dialogue_stem_files(root))
-        raw_wav, meta = synthesize_navoiy_segment(**request)
-        if (meta.get('verification') or {}).get('needsReview'):
-            return wav_path, old_duration, current, False
-    else:
-        tts_payload, _ = build_tts_payload(updated_seg, perf, voice, model_tts, age_group=age_group)
-        tts_resp = context.generate(root, model_tts, tts_payload)
-        raw_wav, meta = decode_tts_audio(tts_resp)
-    if meta.get('audioWarnings') or float(meta['durationSeconds']) >= old_duration - 0.05:
+    key, render = prepare_take(root, context, updated_seg, perf, voice, model_tts, speaker_id, assigned)
+    # A QC pass can run alignment again. Identical seeded Navoiy takes
+    # rejected against the same duration need no second render.
+    rejected = getattr(context, 'rejected_timing_takes', None) if model_tts == 'navoiy-tts' else None
+    attempt = (key, old_duration)
+    if rejected is not None and attempt in rejected:
+        return wav_path, old_duration, current, False
+    raw_wav, meta = render()
+    if ((meta.get('verification') or {}).get('needsReview') or meta.get('audioWarnings')
+            or float(meta['durationSeconds']) >= old_duration - 0.05):
+        if rejected is not None:
+            rejected.add(attempt)
         return wav_path, old_duration, current, False
     tmp_wav = wav_path.with_suffix('.tmp')
     tmp_wav.write_bytes(raw_wav)
@@ -353,7 +373,6 @@ def align_speech(path: Path, context) -> dict:
         raise ValueError('Invalid sync directory')
 
     aligned_items = []
-    translation_updated = False
     dialogue_files = _dialogue_files(root, context)
     prev_speaker = None
     prev_text = ''
@@ -439,7 +458,11 @@ def align_speech(path: Path, context) -> dict:
                     seg.update(beforeTimingEdit=seg['text'], text=used_text, annotatedText=timing_annotation(seg, used_text),
                                timingEdited=True, **duration_advisory(used_text, slot_duration))
                     condensed = True
-                    translation_updated = True
+                    # The new WAV and manifest already exist. Checkpoint its
+                    # script before a pause can restart alignment on old text.
+                    tmp_trans = translation_path.with_suffix('.tmp')
+                    tmp_trans.write_text(json.dumps(translation, ensure_ascii=False, indent=2), encoding='utf-8')
+                    tmp_trans.replace(translation_path)
             except (AIError, ValueError):
                 # Retain the reviewed line on an unsuccessful timing edit.
                 pass
@@ -471,6 +494,10 @@ def align_speech(path: Path, context) -> dict:
                 tempo > 1.01 or abs(pitch_semitones) >= .1 or added_pause or aligned_duration < tts_duration - .06):
             from app.services.speech_verification import check_sync_audio
             speech_check = check_sync_audio(out_wav, tts_item)
+            if (speech_check and speech_check.get('letterIssues') and tempo > 1.01
+                    and abs(pitch_semitones) < .1 and not added_pause):
+                speech_check, aligned_duration = _try_alternate_tempo(
+                    src_wav, out_wav, tempo, tts_item, speech_check, aligned_duration, slot_duration)
 
         aligned_end = round(aligned_start + aligned_duration, 3)
         needs_review = (aligned_end > deadline + 0.08 or aligned_start > orig_start + 0.25
@@ -509,11 +536,6 @@ def align_speech(path: Path, context) -> dict:
                 file=f'sync/segments/{seg_id}.wav',
             )
         )
-
-    if translation_updated:
-        tmp_trans = translation_path.with_suffix('.tmp')
-        tmp_trans.write_text(json.dumps(translation, ensure_ascii=False, indent=2), encoding='utf-8')
-        tmp_trans.replace(translation_path)
 
     # Assemble single 24 kHz mono synchronized speech track on timeline.
     total_samples = max(1, int(round(max_end * TARGET_SAMPLE_RATE)))

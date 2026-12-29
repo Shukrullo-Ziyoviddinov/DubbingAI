@@ -15,7 +15,11 @@ from test_api import client
 
 
 def _pcm_response(seconds: float = 0.8, sr: int = 24000) -> dict:
-    raw = b'\x01\x00' * int(round(seconds * sr))
+    frames = int(round(seconds * sr))
+    # Audible synthetic tone with a quiet tail, not a silent DC offset.
+    tone = 4000 * np.sin(np.arange(frames) * .06)
+    tone[-480:] = 0
+    raw = tone.astype('<i2').tobytes()
     return {
         'candidates': [
             {
@@ -57,6 +61,7 @@ def test_serve_built_client_index(client):
 
 
 def test_full_17_stage_e2e_pipeline(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, 'tts_verification', 'off')
     main._RATE_BUCKETS.clear()
     db = main.app.state.jobs = mongomock.MongoClient(tz_aware=True).dubbing.jobs
     store = main.app.state.store

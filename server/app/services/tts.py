@@ -1,190 +1,57 @@
 """Per-segment Uzbek speech synthesis with Navoiy or Gemini and a per-job cache."""
-import base64
 import hashlib
-import io
 import json
 import re
 import wave
+from contextlib import closing
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Callable, Protocol
 
 from app.core.config import settings
 from app.services.gemini_client import AIError
+from app.services.gemini_tts import build_tts_payload, build_tts_prompt, decode_tts_audio
+from app.services.take_selection import dialogue_stem_files
 
 SAFE_ID = re.compile(r'^[A-Za-z0-9._-]+$')
 
-EMOTION_HINTS = {
-    'neutral': 'calm, natural conversational tone',
-    'happy': 'warm, cheerful, smiling tone',
-    'fear': 'tense, anxious, slightly trembling voice',
-    'anger': 'sharp, firm, angry tone',
-    'surprise': 'startled, expressive, surprised tone',
-    'sadness': 'sorrowful, heavy, subdued tone',
-    'sarcasm': 'dry, ironic, subtly mocking tone',
-    'excitement': 'energetic, enthusiastic, animated tone',
-    'unclear': 'natural balanced tone',
-}
 
-DELIVERY_HINTS = {
-    'normal': '',
-    'laughing': 'speak with natural audible laughter or chuckle woven into the voice',
-    'crying': 'speak with tearful, trembling, choked crying emotion',
-    'shouting': 'project loudly and forcefully as if shouting in intense emotion',
-    'whispering': 'speak very softly in a quiet, intimate whisper',
-    'breathy': 'speak with an airy, breathless, urgent vocal quality',
-    'staccato': 'articulate each word distinctly and deliberately, word-by-word with crisp separation',
-}
+@dataclass(frozen=True)
+class TakeRequest:
+    root: Path
+    context: object
+    segment: dict
+    performance: dict
+    voice: str
+    model: str
+    speaker_id: str
+    gender: str
+    age: str
+    verification: tuple
+    repair: bool
+    references: dict | None = None
 
-SPEED_HINTS = {
-    'slow': 'Speak slowly and deliberately.',
-    'normal': 'Speak at a natural conversational pace.',
-    'fast': 'Speak briskly and energetically.',
-    'variable': 'Vary the speaking pace naturally according to the emotion.',
-    'unclear': 'Speak at a natural conversational pace.',
-}
+
+class SpeechProvider(Protocol):
+    def prepare(self, request: TakeRequest) -> tuple[str, dict, Callable[[], tuple[bytes, dict]]]:
+        """Return the prompt, cache parameters and a lazy verified WAV renderer."""
+        ...
+
+
+def _adapter(provider: str) -> SpeechProvider:
+    if provider == 'gemini':
+        from app.services import gemini_tts
+        return gemini_tts
+    if provider == 'navoiy':
+        from app.services import navoiy_tts
+        return navoiy_tts
+    raise ValueError(f'Unsupported TTS provider: {provider}')
 
 
 class Tts(Protocol):
     def synthesize(self, workspace: Path, manifest: Path) -> Path:
         """Return the updated job manifest path after this stage."""
         ...
-
-
-def decode_tts_audio(response: dict) -> tuple[bytes, dict]:
-    """Decode Gemini TTS inlineData into validated 24 kHz mono WAV bytes and metadata."""
-    candidate = response.get('candidates', [{}])[0]
-    if candidate.get('finishReason') != 'STOP':
-        raise ValueError('Incomplete TTS response')
-    parts = candidate.get('content', {}).get('parts', [])
-    inline = next((p['inlineData'] for p in parts if 'inlineData' in p), None)
-    if not inline or 'data' not in inline:
-        raise ValueError('Missing TTS audio payload')
-    raw = base64.b64decode(inline['data'], validate=True)
-    mime = inline.get('mimeType', '')
-    if mime.startswith('audio/L16') or mime.startswith('audio/pcm'):
-        rate = 24000
-        for item in mime.split(';')[1:]:
-            if item.strip().startswith('rate='):
-                rate = int(item.strip().split('=')[1])
-        if rate != 24000 or not raw or len(raw) % 2:
-            raise ValueError('Unexpected PCM output')
-        buffer = io.BytesIO()
-        with wave.open(buffer, 'wb') as wav:
-            wav.setnchannels(1)
-            wav.setsampwidth(2)
-            wav.setframerate(rate)
-            wav.writeframes(raw)
-        raw = buffer.getvalue()
-    elif not mime.startswith('audio/wav'):
-        raise ValueError('Unsupported TTS audio format')
-    with wave.open(io.BytesIO(raw), 'rb') as wav:
-        frames = wav.getnframes()
-        channels = wav.getnchannels()
-        sample_rate = wav.getframerate()
-        if not frames or channels != 1:
-            raise ValueError('Invalid WAV sample')
-    meta = dict(
-        sampleRate=sample_rate,
-        channels=channels,
-        frames=frames,
-        durationSeconds=round(frames / sample_rate, 3),
-    )
-    return raw, meta
-
-
-def _pause_guidance(events: list[dict], seg_start: float, seg_end: float) -> str:
-    duration = max(0.1, seg_end - seg_start)
-    notes = []
-    for ev in events:
-        kind = ev.get('kind')
-        if kind not in ('pause', 'breath', 'laugh', 'sob'):
-            continue
-        rel = max(0.0, ev.get('start', seg_start) - seg_start)
-        ev_dur = round(max(0.05, ev.get('end', seg_start) - ev.get('start', seg_start)), 2)
-        ratio = rel / duration
-        pos = 'at the start' if ratio < 0.25 else ('near the end' if ratio > 0.75 else 'mid-sentence')
-        if kind == 'pause':
-            notes.append(f'include a brief {ev_dur}s pause {pos}')
-        elif kind == 'breath':
-            notes.append(f'take a natural breath {pos}')
-        elif kind == 'laugh':
-            notes.append(f'add a brief natural laugh {pos}')
-        elif kind == 'sob':
-            notes.append(f'add a brief tearful sob {pos}')
-    return '; '.join(notes[:5])
-
-
-def build_tts_prompt(segment: dict, performance: dict | None, age_group: str = 'unknown') -> str:
-    """Build Uzbek dubbing TTS prompt with emotion, delivery, speed, and pause cues."""
-    perf = performance or {}
-    emotion = perf.get('emotion', 'neutral')
-    delivery = [d for d in perf.get('delivery', ['normal']) if d != 'normal']
-    speed = perf.get('speed', 'normal')
-    intensity = perf.get('intensity', 'medium')
-    instruction = (perf.get('instruction') or '').strip()
-    events = perf.get('events') or []
-    seg_start = float(segment.get('start', 0.0))
-    seg_end = float(segment.get('end', seg_start + 1.0))
-    target_dur = round(max(0.1, seg_end - seg_start), 2)
-
-    style_parts = ['Speak clearly and naturally in Uzbek (Latin script).']
-    if emotion != 'neutral' and emotion in EMOTION_HINTS:
-        style_parts.append(f'Tone: {EMOTION_HINTS[emotion]}.')
-    if age_group == 'child':
-        style_parts.append('Use a young child-like voice.')
-    elif age_group == 'senior':
-        style_parts.append('Use a mature elderly voice.')
-    delivery_notes = [DELIVERY_HINTS[d] for d in delivery if d in DELIVERY_HINTS and DELIVERY_HINTS[d]]
-    if delivery_notes:
-        style_parts.append('Delivery: ' + ', '.join(delivery_notes) + '.')
-    if speed == 'slow':
-        style_parts.append('Speak slowly.')
-    elif speed == 'fast':
-        style_parts.append('Speak briskly.')
-    event_note = _pause_guidance(events, seg_start, seg_end)
-    if event_note:
-        style_parts.append(event_note + '.')
-    if instruction:
-        style_parts.append(instruction)
-    style_parts.append('Read ONLY this exact Uzbek text:\n' + segment['text'].strip())
-    return ' '.join(style_parts)
-
-
-def _normalize_uzbek_text(text: str) -> str:
-    """Normalize ASCII o'/g' to Uzbek o‘/g‘ so TTS detects Uzbek orthography reliably."""
-    text = re.sub(r"\b([OoGg])['’`ʼ]", r"\1‘", text)
-    text = re.sub(r"([OoGg])['’`ʼ]", r"\1‘", text)
-    return text
-
-
-def build_tts_payload(
-    segment: dict,
-    performance: dict | None,
-    voice: str,
-    model: str,
-    age_group: str = 'unknown',
-) -> tuple[dict, str]:
-    """Build model-appropriate TTS request payload (3.x pure text vs 2.5 prompt) and cache key seed."""
-    text = _normalize_uzbek_text(segment['text'].strip())
-    if '3.' in model:
-        events = (performance or {}).get('events') or []
-        seg_start = float(segment.get('start', 0.0))
-        seg_end = float(segment.get('end', seg_start + 1.0))
-        dur = max(0.1, seg_end - seg_start)
-        if any(e.get('kind') == 'pause' and (e.get('start', seg_start) - seg_start) / dur < 0.25 for e in events):
-            text = '<short pause> ' + text
-        prompt_seed = text
-    else:
-        prompt_seed = build_tts_prompt(segment, performance, age_group=age_group)
-
-    payload = {
-        'contents': [{'parts': [{'text': prompt_seed}]}],
-        'generationConfig': {
-            'responseModalities': ['AUDIO'],
-            'speechConfig': {'voiceConfig': {'prebuiltVoiceConfig': {'voiceName': voice}}},
-        },
-    }
-    return payload, prompt_seed
 
 
 def resolve_voice_attributes(
@@ -275,38 +142,53 @@ def _write_manifest(output_dir: Path, payload: dict) -> None:
     tmp.replace(output_dir / 'manifest.json')
 
 
-def navoiy_request(segment, perf, voice, speaker_id, refs, assigned, *, stems=None):
-    """Build identical performance input and cache identity for all synthesis paths."""
-    from app.services.navoiy_tts import prepare_navoiy_text, resolve_navoiy_reference
-    from app.services.pronunciation import pronunciation_text
+def prepare_take(root, context, segment, perf, voice, model, speaker_id, assigned,
+                 *, refs=None, stems=None, repair=False, neighbors=None):
+    """Return a stable cache key and lazy renderer for initial, timing and QC passes."""
     from app.services.speaker_detection import read_clip
     from app.services.speech_verification import verifier_identity
     from app.services.take_selection import delivery_features
 
-    ref, seed = resolve_navoiy_reference(voice, speaker_id, refs)
-    seed += 1009 * int(segment.get('takeRevision', 0))
+    provider = context.doc.get('ttsProvider') or settings.tts_provider
+    if model == 'navoiy-tts':
+        provider = 'navoiy'
     gender, age, _ = resolve_voice_attributes(
-        voice, assigned, provider='navoiy', is_override=bool(segment.get('voiceOverride'))
+        voice, assigned, provider=provider, is_override=bool(segment.get('voiceOverride'))
     )
-    text = prepare_navoiy_text(segment, perf)
-    verification = verifier_identity()
-    source = {}
+    identity = verifier_identity()
     start, end = float(segment['start']), float(segment['end'])
-    if stems and verification[0] == 'local' and end > start:
+    source = {}
+    clip = None
+    if stems is None:
+        stems = dialogue_stem_files(root)
+    if stems and (identity[0] == 'local' or provider == 'gemini') and end > start:
         try:
-            source = delivery_features(read_clip(stems, start, end))
+            clip = read_clip(stems, start, end)
+            if identity[0] == 'local':
+                source = delivery_features(clip)
         except (ValueError, OSError):
-            pass  # A segment outside the dialogue stem has no delivery reference.
-    perf = dict(perf or {}, targetSeconds=round(end - start, 4), sourceDelivery=source,
+            pass
+    perf = dict(perf or {}, targetSeconds=round(end-start, 4), sourceDelivery=source,
                 scriptText=segment['text'], takeRevision=segment.get('takeRevision', 0))
-    config = dict(version=4, speaker=speaker_id, seed=seed, gender=gender, age=age,
-                  verification=verification, maxTakes=settings.navoiy_max_takes,
-                  pronunciation=pronunciation_text(text),
-                  reference=hashlib.sha256(ref.read_bytes()).hexdigest(),
-                  performance={k: perf.get(k) for k in ('emotion', 'delivery', 'speed', 'pace',
-                                                       'targetSeconds', 'sourceDelivery')})
-    key = _cache_key('navoiy-tts', voice, segment['text'], text, config, provider='navoiy')
-    return dict(text=text, ref_wav=ref, perf=perf, gender=gender, age_group=age, seed=seed), key
+    if provider == 'navoiy':
+        model = 'navoiy-tts'
+    elif provider == 'gemini':
+        from app.services.gemini_prosody import direct
+        if neighbors is None:
+            # Timing edits and QC repairs also need the adjacent turns.
+            script = root / 'translated/dialogue_uz.json'
+            if script.is_file():
+                lines = json.loads(script.read_text(encoding='utf-8'))['segments']
+                for i, line in enumerate(lines):
+                    if line['id'] == segment['id']:
+                        neighbors = (lines[i-1] if i else None, lines[i+1] if i+1 < len(lines) else None)
+                        break
+        perf = direct(segment, perf, clip, *(neighbors or (None, None)))
+    request = TakeRequest(root, context, segment, perf, voice, model, speaker_id, gender, age,
+                          identity, repair, refs)
+    prompt, config, run = _adapter(provider).prepare(request)
+    key = _cache_key(model, voice, segment['text'], prompt, config, provider=provider)
+    return key, run
 
 
 def update_take(root, sid, voice, key, meta):
@@ -321,6 +203,41 @@ def update_take(root, sid, voice, key, meta):
             item.update(voice=voice, cacheKey=key, cached=False)
             _write_manifest(target, manifest)
             return
+
+
+def _navoiy_line(root, context, seg, assignments, perf, refs, stems):
+    speaker, voice, _ = _resolve_voice(seg, assignments, 'navoiy-tts')
+    assigned = assignments.get(speaker) or {}
+    voice = voice or assigned.get('voice') or 'navoiy_clone'
+    key, render = prepare_take(root, context, seg, perf, voice, 'navoiy-tts', speaker, assigned,
+                               refs=refs, stems=stems)
+    return speaker, voice, key, render
+
+
+def render_reviewed_lines(path, context, lines, finished):
+    """Use translation wait time only for approved batches on a fresh local job."""
+    from app.services.navoiy_tts import extract_speaker_references
+    from app.services.voice_manager import cast
+
+    root = path.parent.parent
+    if finished.is_set() or len(context.early_speech) >= 24:
+        return
+    speakers = context.results['detecting_speakers']['output']['speakers']
+    assignments = cast(speakers, context.doc.get('voiceAssignments'), 'navoiy-tts',
+                       provider='navoiy', defaults=context.doc.get('navoiyVoices'))
+    data = json.loads((root/'transcripts/emotions.json').read_text(encoding='utf-8'))
+    emotions = {p['segmentId']: p for p in data['performances']}
+    stems = dialogue_stem_files(root)
+    refs = extract_speaker_references(root)
+    for seg in lines:
+        if finished.is_set() or len(context.early_speech) >= 24:
+            break
+        sid = seg['id']
+        if not SAFE_ID.fullmatch(sid):
+            continue
+        context.check_stop()
+        _, _, key, render = _navoiy_line(root, context, seg, assignments, emotions.get(sid), refs, stems)
+        context.early_speech[sid] = (key, render())
 
 
 def synthesize(path: Path, context) -> dict:
@@ -356,39 +273,40 @@ def synthesize(path: Path, context) -> dict:
     assignments = context.doc.get('voiceAssignments') or {}
     provider = context.doc.get('ttsProvider') or settings.tts_provider
     default_model = 'navoiy-tts' if provider == 'navoiy' else settings.gemini_tts_model
+    from app.services.speech_verification import get_verifier, verifier_identity
+
+    verifier = get_verifier(verifier_identity())
+    if (provider == 'gemini' and settings.gemini_cuda_verifier and verifier is not None
+            and hasattr(context, 'resources')):
+        verifier.accelerate_for_job(context.resources)
+    stems = dialogue_stem_files(root)
     navoiy_refs = None
     if provider == 'navoiy':
-        from app.services.navoiy_tts import _dialogue_stem_files, extract_speaker_references, synthesize_navoiy_segment
-        from app.services.speech_verification import get_verifier, verifier_identity
-
+        from app.services.navoiy_tts import extract_speaker_references
         navoiy_refs = extract_speaker_references(root)
-        stems = _dialogue_stem_files(root)
-        get_verifier(verifier_identity())  # Fail once, before synthesis, for broken installations.
     results = []
     cached_hits = 0
     generated_count = 0
     failed_count = 0
 
-    for index, seg in enumerate(segments):
-        context.check_stop()
-        context.report(int(100 * index / max(1, len(segments))))
+    from app.services.gemini_client import ordered_requests
+
+    def render_line(index):
+        seg = segments[index]
         seg_id = seg['id']
         if not SAFE_ID.match(seg_id):
             raise ValueError(f'Unsafe segment ID: {seg_id}')
-        speaker_id, voice, model = _resolve_voice(seg, assignments, default_model)
-        assigned = assignments.get(speaker_id) or {}
-        is_override = bool(seg.get('voiceOverride'))
         perf = emotions_by_id.get(seg_id)
-
         if provider == 'navoiy':
             model = 'navoiy-tts'
-            voice = voice or assigned.get('voice') or 'navoiy_clone'
-            request, key = navoiy_request(seg, perf, voice, speaker_id, navoiy_refs, assigned, stems=stems)
+            speaker_id, voice, key, render = _navoiy_line(
+                root, context, seg, assignments, perf, navoiy_refs, stems)
         else:
-            gender, age_group, _ = resolve_voice_attributes(voice, assigned, provider='gemini', is_override=is_override)
-            payload, prompt = build_tts_payload(seg, perf, voice, model, age_group=age_group)
-            gen_config = payload['generationConfig']
-            key = _cache_key(model, voice, seg['text'].strip(), prompt, gen_config, provider='gemini')
+            speaker_id, voice, model = _resolve_voice(seg, assignments, default_model)
+            assigned = assignments.get(speaker_id) or {}
+            key, render = prepare_take(root, context, seg, perf, voice, model, speaker_id, assigned,
+                                       stems=stems, neighbors=(segments[index-1] if index else None,
+                                                              segments[index+1] if index+1 < len(segments) else None))
 
         wav_path = output_dir / f'{seg_id}.wav'
         prev = previous_items.get(seg_id)
@@ -396,66 +314,83 @@ def synthesize(path: Path, context) -> dict:
         if prev and prev.get('status') == 'done' and prev.get('cacheKey') == key:
             meta = _valid_cached_wav(wav_path)
             if meta is not None:
-                cached_hits += 1
-                results.append({**prev, **meta, 'cached': True, 'speakerId': speaker_id,
-                                'voice': voice, 'file': f'tts/{seg_id}.wav'})
-                continue
-
+                cached = {**prev, **meta, 'cached': True, 'speakerId': speaker_id,
+                          'voice': voice, 'file': f'tts/{seg_id}.wav'}
+                return cached, None, None
         try:
-            if provider == 'navoiy':
-                raw_wav, meta = synthesize_navoiy_segment(**request, check_stop=context.check_stop)
-            else:
-                response = context.generate(root, model, payload)
-                raw_wav, meta = decode_tts_audio(response)
-            tmp_wav = wav_path.with_suffix('.tmp')
-            tmp_wav.write_bytes(raw_wav)
-            tmp_wav.replace(wav_path)
-            generated_count += 1
-            results.append(dict(
-                segmentId=seg_id,
-                speakerId=speaker_id,
-                voice=voice,
-                model=model,
-                file=f'tts/{seg_id}.wav',
-                cacheKey=key,
-                status='done',
-                cached=False,
-                **meta,
-            ))
-            _write_manifest(output_dir, dict(provider=provider, model=default_model, segments=results))
-        except Paused:
-            raise
-        except AIError as exc:
-            failed_count += 1
-            results.append(dict(
-                segmentId=seg_id,
-                speakerId=speaker_id,
-                voice=voice,
-                model=model,
-                file=None,
-                cacheKey=key,
-                status='failed',
-                error=str(exc),
-            ))
-            # Preserve all already-completed segments in manifest before stopping.
-            for rem in segments[index + 1:]:
-                if rem['id'] in previous_items and previous_items[rem['id']].get('status') == 'done':
-                    results.append(previous_items[rem['id']])
-            _write_manifest(output_dir, dict(provider=provider, model=default_model, segments=results))
-            raise
+            early = getattr(context, 'early_speech', {}).pop(seg_id, None) if provider == 'navoiy' else None
+            result = early[1] if early and early[0] == key else render()
         except Exception as exc:
-            failed_count += 1
-            results.append(dict(
-                segmentId=seg_id,
-                speakerId=speaker_id,
-                voice=voice,
-                model=model,
-                file=None,
-                cacheKey=key,
-                status='failed',
-                error=str(exc),
-            ))
-            _write_manifest(output_dir, dict(provider=provider, model=default_model, segments=results))
+            # Keep checkpoint and error handling on the pipeline thread.
+            result = exc
+        return None, (seg_id, speaker_id, voice, model, key, wav_path), result
+
+    # Local synthesis owns a single GPU decoder and process-wide sampling state.
+    workers = settings.gemini_parallel_requests if provider == 'gemini' else 1
+    if any((a or {}).get('model') == 'navoiy-tts' for a in assignments.values()):
+        workers = 1
+    lines = ordered_requests(range(len(segments)), render_line, context.check_stop, workers=workers)
+    with closing(lines):
+        for index, (cached, info, result) in enumerate(lines):
+            context.report(int(100 * index / max(1, len(segments))))
+            if cached is not None:
+                cached_hits += 1
+                results.append(cached)
+                continue
+            seg_id, speaker_id, voice, model, key, wav_path = info
+            try:
+                if isinstance(result, Exception):
+                    raise result
+                raw_wav, meta = result
+                tmp_wav = wav_path.with_suffix('.tmp')
+                tmp_wav.write_bytes(raw_wav)
+                tmp_wav.replace(wav_path)
+                generated_count += 1
+                results.append(dict(
+                    segmentId=seg_id,
+                    speakerId=speaker_id,
+                    voice=voice,
+                    model=model,
+                    file=f'tts/{seg_id}.wav',
+                    cacheKey=key,
+                    status='done',
+                    cached=False,
+                    **meta,
+                ))
+                _write_manifest(output_dir, dict(provider=provider, model=default_model, segments=results))
+            except Paused:
+                raise
+            except AIError as exc:
+                failed_count += 1
+                results.append(dict(
+                    segmentId=seg_id,
+                    speakerId=speaker_id,
+                    voice=voice,
+                    model=model,
+                    file=None,
+                    cacheKey=key,
+                    status='failed',
+                    error=str(exc),
+                ))
+                # Preserve all already-completed segments in manifest before stopping.
+                for rem in segments[index + 1:]:
+                    if rem['id'] in previous_items and previous_items[rem['id']].get('status') == 'done':
+                        results.append(previous_items[rem['id']])
+                _write_manifest(output_dir, dict(provider=provider, model=default_model, segments=results))
+                raise
+            except Exception as exc:
+                failed_count += 1
+                results.append(dict(
+                    segmentId=seg_id,
+                    speakerId=speaker_id,
+                    voice=voice,
+                    model=model,
+                    file=None,
+                    cacheKey=key,
+                    status='failed',
+                    error=str(exc),
+                ))
+                _write_manifest(output_dir, dict(provider=provider, model=default_model, segments=results))
 
     _write_manifest(output_dir, dict(provider=provider, model=default_model, segments=results))
     if failed_count:

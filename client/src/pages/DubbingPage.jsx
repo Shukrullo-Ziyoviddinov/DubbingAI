@@ -221,7 +221,7 @@ export default function DubbingPage() {
                       }}
                       style={{margin:0, padding:'6px 8px', fontSize:13}}
                     />
-                    {activeProvider === 'navoiy' && (seg.pendingTake
+                    {seg.pendingTake
                       ? <span className="take-pending">Qayta ovozlashtirish uchun belgilandi</span>
                       : seg.audioKey && <details className={'take-info' + (seg.speech?.needsReview ? ' review' : '')}>
                         <summary>{seg.speech?.needsReview ? 'Talaffuzni tinglab tekshiring' : 'Ijroni tinglash'}
@@ -233,12 +233,16 @@ export default function DubbingPage() {
                           <p><b>Model eshitgan gap</b> — {seg.speech.recognized || 'Nutq tanilmadi'}</p>
                           {seg.speech.missingWords?.length > 0 &&
                             <p>Tushib qolgan bo‘lishi mumkin — {seg.speech.missingWords.join(', ')}</p>}
-                          {seg.speech.omittedUnits?.length > 0 &&
+                          {seg.speech.letterIssues?.length > 0 &&
+                            <p>Talaffuzni tekshiring — {seg.speech.letterIssues.map(x =>
+                              x.word + ' (' + x.unit + (x.heard ? ' → ' + x.heard : ' eshitilmadi') + ')'
+                            ).join(', ')}</p>}
+                          {!seg.speech.letterIssues?.length && seg.speech.omittedUnits?.length > 0 &&
                             <p>Tekshiriladigan tovushlar — {seg.speech.omittedUnits.map(x => x.word + ' (' + x.unit + ')').join(', ')}</p>}
                         </>}
                         <button type="button" disabled={busy || voiceBusy}
                           onClick={()=>updateDialogueLine(seg.id, {newTake:true})}>Yangi ijro uchun belgilash</button>
-                      </details>)}
+                      </details>}
                   </div>
                 ))}
               </div>

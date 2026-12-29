@@ -3,12 +3,13 @@ from app.services.voice_manager import cast, VOICE_PROFILES, VOICE_STYLES
 from test_api import client
 
 
-def test_new_navoiy_take_keeps_script_and_invalidates_only_this_preview(client):
+@pytest.mark.parametrize('provider, voice', [('navoiy','navoiy_female_young'), ('gemini','Kore')])
+def test_new_take_keeps_script_and_invalidates_only_this_preview(client, provider, voice):
     import json
     import main
     import mongomock
     db = main.app.state.jobs = mongomock.MongoClient(tz_aware=True).dubbing.jobs
-    uid = client.post('/api/jobs', json={'ttsProvider': 'navoiy'}).json()['jobId']
+    uid = client.post('/api/jobs', json={'ttsProvider': provider}).json()['jobId']
     db.update_one({'jobId': uid}, {'$set': {'status': 'ready'}})
     root = main.app.state.store.path(uid)
     try:
@@ -16,9 +17,9 @@ def test_new_navoiy_take_keeps_script_and_invalidates_only_this_preview(client):
         (root / 'tts').mkdir(exist_ok=True)
         script = root / 'translated/dialogue_uz.json'
         segments = [dict(id=sid, text='Salom', annotatedText='[xursand]Salom[/xursand]',
-                         voiceOverride='navoiy_female_young') for sid in ('a', 'b')]
+                         voiceOverride=voice) for sid in ('a', 'b')]
         script.write_text(json.dumps(dict(segments=segments)))
-        items = [dict(segmentId=sid, voice='navoiy_female_young', status='done',
+        items = [dict(segmentId=sid, voice=voice, status='done',
                       cacheKey='cache', scriptText='Salom') for sid in ('a', 'b')]
         (root / 'tts/manifest.json').write_text(json.dumps(dict(segments=items)))
         url = f'/api/jobs/{uid}/dialogue'

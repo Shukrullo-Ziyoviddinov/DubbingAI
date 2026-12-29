@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import mongomock
 import numpy as np
+import pytest
 import soundfile as sf
 
 import main
@@ -19,7 +20,10 @@ def _write_tone(path, seconds: float, freq: float = 220.0, sr: int = 24000):
 
 def _pcm_response(seconds: float = 0.8, sr: int = 24000) -> dict:
     frames = int(round(seconds * sr))
-    raw = b'\x01\x00' * frames
+    # Audible synthetic tone with a quiet tail, not a silent DC offset.
+    tone = 4000 * np.sin(np.arange(frames) * .06)
+    tone[-480:] = 0
+    raw = tone.astype('<i2').tobytes()
     return {
         'candidates': [
             {
@@ -48,6 +52,28 @@ def test_time_stretch_preserves_sample_rate_and_adjusts_duration(tmp_path):
     assert info.samplerate == 24000
     assert info.channels == 1
     assert 1.85 <= info.duration <= 2.15
+
+
+@pytest.mark.parametrize('errors, seconds, keep', [(0, 1, True), (1, 1, False), (0, 1.2, False)])
+def test_alternate_tempo_must_improve_pronunciation_and_preserve_time(
+        tmp_path, monkeypatch, errors, seconds, keep):
+    from app.services import speech_verification, synchronization
+    dest = tmp_path / 'voice.wav'
+    _write_tone(dest, 1)
+    before = dest.read_bytes()
+    initial = dict(letterIssues=[dict(unit="g'", heard='g')], missingWords=[], unitErrors=1)
+    better = dict(aligned=True, recognized="oyog'i", letterIssues=[], missingWords=[], unitErrors=errors)
+
+    def render(src, dst, tempo, *, atempo_only):
+        assert atempo_only and tempo == 1.06
+        _write_tone(dst, seconds, 340)
+
+    monkeypatch.setattr(synchronization, 'time_stretch', render)
+    monkeypatch.setattr(speech_verification, 'check_sync_audio', lambda *_: better)
+    result, _ = synchronization._try_alternate_tempo(tmp_path/'src.wav', dest, 1.06, {}, initial, 1., 1.)
+    assert bool(result.get('alternateTempo')) == keep
+    assert (before != dest.read_bytes()) == keep
+    assert not dest.with_suffix('.alternate.wav').exists()
 
 
 def test_pause_extension_uses_existing_silence_only(tmp_path):
@@ -179,6 +205,7 @@ def test_align_speech_refines_onset_from_dialogue_stem(tmp_path):
 
 def test_align_speech_condenses_and_resynthesizes_overlong_segment(tmp_path, monkeypatch):
     from app.core.config import settings
+    monkeypatch.setattr(settings, 'tts_verification', 'off')
 
     monkeypatch.setattr(settings, 'gemini_translation_model', 'gemini-3.5-flash-lite')
     monkeypatch.setattr(settings, 'gemini_tts_model', 'gemini-2.5-flash-preview-tts')
@@ -254,6 +281,16 @@ def test_align_speech_condenses_and_resynthesizes_overlong_segment(tmp_path, mon
         report=lambda pct, **kw: None,
         generate=fake_generate,
     )
+    from app.services import synchronization as sync_service
+    original_stretch = sync_service.time_stretch
+
+    def assert_checkpoint(*args, **kwargs):
+        saved = json.loads((tmp_path / 'translated/dialogue_uz.json').read_text(encoding='utf-8'))
+        assert saved['segments'][0]['text'] == 'Qisqa gap.'
+        assert saved['segments'][0]['timingEdited']
+        return original_stretch(*args, **kwargs)
+
+    monkeypatch.setattr(sync_service, 'time_stretch', assert_checkpoint)
     out = align_speech(video, ctx)
     assert out['condensedCount'] == 1
     assert calls == ['gemini-3.5-flash-lite', 'gemini-2.5-flash-preview-tts']

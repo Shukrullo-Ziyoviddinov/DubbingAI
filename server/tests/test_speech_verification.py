@@ -8,7 +8,7 @@ import soundfile as sf
 
 from app.core.config import settings
 from app.services import navoiy_tts, take_selection
-from app.services.pronunciation import compare_text, pronunciation_text
+from app.services.pronunciation import alternate_case, compare_text, pronunciation_text
 from app.services.speech_verification import UzbekVerifier, align_letters, verifier_identity
 from app.services.take_selection import speech_summary, worse_replacement
 
@@ -50,6 +50,111 @@ def test_ctc_blank_between_repeats_and_cut_tail():
     assert align_letters(logp[:1], [], 3) is None
 
 
+@pytest.mark.parametrize('script, decoded, word, unit, heard, index', [
+    ('Qachon keladi?', 'kachon keladi', 'qachon', 'q', 'k', 1),
+    ("Bu qonuniy ish.", 'bu konuniy ish', 'qonuniy', 'q', 'k', 1),
+    ("Bugun vaqtim yo‘q.", "bugun vaktim yo'q", 'vaqtim', 'q', 'k', 3),
+    ('G‘alati.', 'galati', "g'alati", "g'", 'g', 1),
+    ('U tog‘ga chiqdi.', 'u togga chiqdi', "tog'ga", "g'", 'g', 3),
+    ("Qishlog‘imga.", "qishlogimga", "qishlog'imga", "g'", 'g', 6),
+    ('Janob Hotorn.', 'janob hoton', 'hotorn', 'r', '', 5),
+    ('Ertaga boramiz.', 'etaga boramiz', 'ertaga', 'r', '', 2),
+    ('Bu kitob yaxshi.', 'bu kitob yashi', 'yaxshi', 'x', '', 3),
+    ('Qishloq.', 'qisloq', 'qishloq', 'sh', 's', 3),
+    ('Qo‘ng‘iroq.', 'qo‘ngiroq', "qo'ng'iroq", "g'", 'g', 4),
+    ('Yong‘oq.', 'yongoq', "yong'oq", "g'", 'g', 4),
+])
+def test_local_letter_position_even_when_average_error_is_low(script, decoded, word, unit, heard, index):
+    issues = compare_text(script, decoded)['letterIssues']
+    assert [(e['word'], e['unit'], e['heard'], e['position']) for e in issues] == [
+        (word, unit, heard, index)]
+
+
+def test_uzbek_apostrophe_is_part_of_alignment_evidence():
+    symbols = ['|', 'g', 'a', '‘', '[PAD]']
+    verifier = UzbekVerifier(SimpleNamespace(config=SimpleNamespace(pad_token_id=4)),
+                             {s: i for i, s in enumerate(symbols)})
+    def run(ids):
+        logp = np.full((len(ids), len(symbols)), -24, dtype=np.float32)
+        logp[np.arange(len(ids)), ids] = 0
+        return verifier.compare(logp, 'G‘a')
+    missing = run([4, 1, 4, 2, 4])
+    assert missing['weakLetters'][0]['letter'] == "g'" and missing['alignment'] < .6
+    good = run([4, 1, 3, 2, 4])
+    assert good['weakLetters'] == [] and good['alignment'] == 1
+
+
+def test_older_saved_reading_gets_letter_review_without_changing_cache():
+    old = dict(compare_text("G'alati.", 'galati'), weakLetters=[])
+    del old['letterIssues']
+    item = dict(verification=dict(mode='local', needsReview=False, spans=[
+        dict(selectedSeed=14, candidates=[dict(seed=14, speech=old)])]))
+    summary = speech_summary(item)
+    assert summary['needsReview'] and summary['letterIssues'][0]['unit'] == "g'"
+    assert 'letterIssues' not in old and not item['verification']['needsReview']
+
+
+def test_case_retry_is_limited_to_the_failed_occurrence_and_keeps_tags():
+    script = "[breath] Hotorn, janob Hotorn!"
+    report = compare_text(script, "hotorn janob hoton")
+    assert alternate_case(script, report) == "[breath] Hotorn, janob hotorn!"
+    assert alternate_case(script, compare_text(script, script)) == script
+    middle = "Qishlog'imga vaqtida boraman."
+    wrong = compare_text(middle, 'qishlogimga vaktida boraman')
+    assert alternate_case(middle, wrong) == "QishloG'imga vaQtida boraman."
+
+
+@pytest.mark.parametrize('text, wrong, retry, plain', [
+    ('Janob Hotorn, keling.', 'janob hoton keling', 'Janob hotorn, keling.', False),
+    ('Bu qonuniy ish.', 'bu konuniy ish', 'Bu qonuniy ish.', True),
+])
+def test_targeted_retry_keeps_the_reference_and_checks_the_unmodified_script(
+        tmp_path, monkeypatch, text, wrong, retry, plain):
+    ref = tmp_path / 'ref.wav'
+    sf.write(ref, np.ones(24000)*.1, 16000)
+    calls = []
+
+    def speak(model, form, instruction, prompt, speed):
+        calls.append((form, prompt, instruction))
+        return np.pad(np.full(20500, .05, np.float32), 2400)
+
+    def check(audio, script):
+        assert script == text
+        heard = wrong if len(calls) < 4 else text
+        return dict(compare_text(script, heard), alignment=.95, aligned=True, weakLetters=[])
+
+    monkeypatch.setattr(navoiy_tts, 'load_navoiy_tts', lambda: object())
+    monkeypatch.setattr(navoiy_tts, '_extract_speaker_embedding', lambda _: None)
+    monkeypatch.setattr(navoiy_tts, 'verifier_identity', lambda: ('local',))
+    monkeypatch.setattr(navoiy_tts, 'get_verifier', lambda _: SimpleNamespace(check=check))
+    monkeypatch.setattr(navoiy_tts, '_synthesize_single_span', speak)
+    monkeypatch.setattr(navoiy_tts, '_resample_audio', lambda a, *args: a)
+    monkeypatch.setattr(take_selection, 'delivery_features', lambda a: {})
+    monkeypatch.setattr(settings, 'navoiy_max_takes', 5)
+    _, meta = navoiy_tts.synthesize_navoiy_segment(text, ref)
+    assert len(calls) == 4 and calls[-1][0] == retry
+    assert all(prompt is calls[0][1] for _, prompt, _ in calls)
+    assert (calls[-1][2] == '<|endofprompt|>') == plain
+    span = meta['verification']['spans'][0]
+    assert span['selectedIndex'] == 3
+    assert (span['selectedSeed'] == span['candidates'][0]['seed']) == plain
+    assert meta['spokenText'] == meta['scriptText'] == text
+    assert not speech_summary(meta)['letterIssues'] and not speech_summary(meta)['needsReview']
+
+
+def test_substitution_cannot_win_just_by_fitting_the_slot(monkeypatch):
+    expected = "Shu ishni ertaga qilish uchun vaqtim yetarli bo'ladi."
+    monkeypatch.setattr(take_selection, 'delivery_features', lambda _: {})
+    def assess(text, length):
+        verifier = SimpleNamespace(check=lambda *_: dict(compare_text(expected, text),
+                                   aligned=True, alignment=1, weakLetters=[]))
+        return take_selection.assess_take(np.zeros(length), verifier, expected, None, 1., {}, [])
+    short = assess(expected.replace('vaqtim', 'vaktim'), 16000)
+    complete = assess(expected, 29000)
+    assert short['needsReview'] and not complete['needsReview']
+    assert take_selection.take_rank(complete) > take_selection.take_rank(short)
+
+
 def test_required_verifier_never_silently_bypassed(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, 'navoiy_verifier_dir', tmp_path)
     monkeypatch.setattr(settings, 'navoiy_verification', 'required')
@@ -83,6 +188,20 @@ def test_sync_rechecks_cut_endings_but_ignores_word_spacing(tmp_path, monkeypatc
         monkeypatch.setattr(speech_verification, 'get_verifier', lambda _: SimpleNamespace(check=recognize))
         monkeypatch.setattr(speech_verification, 'verifier_identity', lambda: ('local',))
         assert speech_verification.check_sync_audio(src, data)['needsReview'] is flag
+
+
+def test_sync_checks_consonant_even_if_total_errors_did_not_increase(tmp_path, monkeypatch):
+    from app.services import speech_verification
+    src = tmp_path / 'line.wav'
+    sf.write(src, np.ones(16000)*.1, 16000)
+    item = dict(spokenText='Qarang, vaqt bor.', verification=dict(spans=[
+        dict(selectedSeed=1, candidates=[dict(seed=1, speech=dict(unitErrors=1))])]))
+    fake = SimpleNamespace(check=lambda _, expected: dict(compare_text(expected, 'qarang vakt bor'),
+                                                         aligned=True, weakLetters=[]))
+    monkeypatch.setattr(speech_verification, 'get_verifier', lambda _: fake)
+    monkeypatch.setattr(speech_verification, 'verifier_identity', lambda: ('local',))
+    result = speech_verification.check_sync_audio(src, item)
+    assert result['needsReview'] and result['letterIssues'][0]['word'] == 'vaqt'
 
 
 @pytest.mark.parametrize('heard,selected,review', [
@@ -122,3 +241,12 @@ def test_multi_take_selection_keeps_full_words(tmp_path, monkeypatch, heard, sel
     assert summary['takes'] == len(heard)
     assert worse_replacement(meta, {}) and not worse_replacement(meta, meta)
 
+
+
+def test_vowel_change_requires_weak_alignment_at_same_character():
+    expected = "Quyosh chiqdi. Bog‘da qushlar sayrayapti."
+    heard = "quyosh chiqdibog'di qushlar sayrayapti"
+    assert not compare_text(expected, heard)['letterIssues']
+    assert not compare_text(expected, heard, weak_letters=[dict(wordIndex=2, position=5)])['letterIssues']
+    result = compare_text(expected, heard, weak_letters=[dict(wordIndex=2, position=6)])
+    assert result['letterIssues'] == [dict(word="bog'da", wordIndex=2, position=5, unit='a', heard='i')]

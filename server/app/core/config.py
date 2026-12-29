@@ -26,6 +26,8 @@ class Settings(BaseSettings):
     hf_token: SecretStr = SecretStr("")
     gemini_free_project_confirmed: bool = False
     gemini_min_interval_seconds: float = Field(2, ge=0, le=3600)
+    gemini_parallel_requests: int = Field(3, ge=1, le=4)
+    gemini_cuda_verifier: bool = True
     gemini_translation_model: str = ""
     gemini_qc_model: str = ""
     gemini_transcription_model: str = ""
@@ -35,12 +37,19 @@ class Settings(BaseSettings):
     gemini_tts_model: str = ""
     tts_provider: Literal["gemini", "navoiy"] = "gemini"
     navoiy_model_dir: Path = Path("ai_models/navoiy-tts")
+    navoiy_cuda_graph: bool = True
+    navoiy_flow_graph: bool = True
+    navoiy_cuda_verifier: bool = True
     navoiy_base_model_dir: Path = Path("ai_models/CosyVoice2-0.5B")
     navoiy_cosyvoice_dir: Path = Path("ai_models/CosyVoice")
     navoiy_verification: Literal["auto", "required", "off"] = "auto"
     navoiy_verifier_dir: Path = Path("ai_models/uzbek-ctc")
     navoiy_lexicon: Path = Path("pronunciation_uz.json")
-    navoiy_max_takes: int = Field(3, ge=2, le=5)
+    gemini_tts_max_takes: int = Field(2, ge=1, le=5)
+    tts_verification: Literal["auto", "required", "off"] | None = None
+    tts_lexicon: Path | None = None
+    tts_verifier_dir: Path | None = None
+    navoiy_max_takes: int = Field(5, ge=2, le=5)
     audio_device: Literal["auto", "cpu", "cuda"] = "auto"
     audio_separator_provider: str = "local"
     audio_separator_model: str = ""

@@ -4,6 +4,9 @@ import json
 import sqlite3
 import threading
 import time
+from weakref import WeakValueDictionary
+from concurrent.futures import ThreadPoolExecutor
+from collections import deque
 from decimal import Decimal
 from pathlib import Path
 
@@ -11,7 +14,45 @@ import httpx
 from app.core.config import ROOT, settings
 
 LOCK = threading.RLock()
+_keys = WeakValueDictionary()
+_usage_lock = threading.Lock()
+_batch = threading.local()
 LAST_CALL = 0.0
+
+
+def ordered_requests(items, perform, check, *, workers=None):
+    """Bound both network calls and buffered audio. Consume in timeline order."""
+    workers = workers or settings.gemini_parallel_requests
+    if workers == 1:
+        for item in items:
+            check()
+            yield perform(item)
+        return
+    pending = deque()
+    stopped = threading.Event()
+
+    def run(item):
+        _batch.stopped = stopped
+        try:
+            return perform(item)
+        except Exception:
+            stopped.set()
+            raise
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        try:
+            for item in items:
+                check()
+                pending.append(pool.submit(run, item))
+                if len(pending) == workers:
+                    yield pending.popleft().result()
+            while pending:
+                check()
+                yield pending.popleft().result()
+        finally:
+            stopped.set()
+            for future in pending:
+                future.cancel()
 
 
 class AIError(Exception):
@@ -102,15 +143,21 @@ class GeminiClient:
                     estimatedCost=sum(r[2] or 0 for r in rows) if rows and all(r[2] is not None for r in rows) else None,
                     costComplete=False, requests=len(rows), audioSeconds=sum(r[3] or 0 for r in rows))
 
-    def generate(self, model, payload, estimated_usage=None, audio_seconds=0, check=lambda: None):
+    def generate(self, model, payload, estimated_usage=None, audio_seconds=0, check=lambda: None, cache_variant=''):
         global LAST_CALL
         if model not in prices()['models']:
             raise AIError('Model yoki tarif sozlanmagan')
         if audio_seconds < 0:
             raise ValueError('Negative duration')
         encoded = json.dumps(payload, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
-        key = hashlib.sha256((model+'\n'+encoded).encode()).hexdigest()
+        # Independent readings share the same wire payload, but not the cached response.
+        namespace = model + ('\n' + cache_variant if cache_variant else '')
+        key = hashlib.sha256((namespace+'\n'+encoded).encode()).hexdigest()
+        # Same request waits for its cached result. Independent requests can
+        # be in flight together, each using its own thread-local client.
         with LOCK:
+            request_lock = _keys.setdefault((self.workspace, key), threading.Lock())
+        with request_lock:
             row = self.db.execute('SELECT state,response FROM calls WHERE key=?', (key,)).fetchone()
             if row:
                 if row[0] == 'done':
@@ -122,20 +169,28 @@ class GeminiClient:
             if not secret:
                 raise AIError('GEMINI_API_KEY kiritilmagan')
             estimate = cost(model, estimated_usage) if estimated_usage is not None else None
-            self.db.execute('INSERT INTO calls VALUES (?,?,?,?,?,?,?,?)',
-                            (key,'pending',model,None,None,None,estimate,audio_seconds))
-            self.db.commit()
             for attempt in range(3):
-                try:
+                with LOCK:
                     check()
                     self.sleep(max(0, settings.gemini_min_interval_seconds-(time.monotonic()-LAST_CALL)))
+                    check()
+                    stopped = getattr(_batch, 'stopped', None)
+                    if stopped is not None and stopped.is_set():
+                        raise AIError('Gemini so‘rovlari to‘xtatildi')
+                    if not attempt:
+                        self.db.execute('INSERT INTO calls VALUES (?,?,?,?,?,?,?,?)',
+                                        (key,'pending',model,None,None,None,estimate,audio_seconds))
+                        self.db.commit()
                     LAST_CALL = time.monotonic()
+                try:
                     response = self.http.post('https://generativelanguage.googleapis.com/v1beta/models/'+model+':generateContent',
                         headers={'x-goog-api-key':secret}, json=payload)
                 except Exception:
                     # Timeouts may already be billed. Keep the pending record.
                     raise AIError('Gemini javobi olinmadi. So‘rov holati noma’lum.') from None
                 if response.status_code == 429:
+                    if stopped is not None:
+                        stopped.set()
                     self.db.execute('DELETE FROM calls WHERE key=?',(key,))
                     self.db.commit()
                     raise AIError('Gemini bepul limiti tugadi. Keyinroq davom ettiring.')
@@ -160,5 +215,6 @@ class GeminiClient:
 
     def sync_job(self, jobs, job_id):
         from app.services.cleanup_service import SCOPE
-        info = self.summary()
-        jobs.update_one({**SCOPE,'jobId':job_id}, {'$set':{**info}})
+        with _usage_lock:
+            info = self.summary()
+            jobs.update_one({**SCOPE,'jobId':job_id}, {'$set':{**info}})

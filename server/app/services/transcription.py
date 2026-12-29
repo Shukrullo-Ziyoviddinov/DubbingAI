@@ -11,7 +11,8 @@ from scipy.signal import resample_poly
 from pydantic import BaseModel, Field, ConfigDict
 from app.core.config import settings
 from app.services.gemini_client import response_schema
-from app.services.source_audit import audit_source
+from app.services.source_audit import audit_source, prepare_audit
+from concurrent.futures import ThreadPoolExecutor
 
 WINDOW = 60
 CONTEXT = 2
@@ -83,66 +84,84 @@ def transcribe(path, context):
     offset = 0.0
     chunk_count = 0
     model = settings.gemini_transcription_model
-    for part_no, part in enumerate(source['parts']):
+    from app.services.gemini_client import ordered_requests
+
+    for part in source['parts']:
         name = part['dialogue']
         if '/' in name or '\\' in name:
             raise ValueError('Invalid stem filename')
-        with sf.SoundFile(root/'stems'/name) as audio:
-            duration = audio.frames/audio.samplerate
-            stems.append((root/'stems'/name, offset, duration))
-            hop = WINDOW * audio.samplerate
-            for start in range(0, audio.frames, hop):
-                if start and CONTEXT and audio.frames - start < audio.samplerate // 20:
-                    # The preceding window already includes this fractional tail.
-                    break
-                context.check_stop()
-                context.report(int(65*(part_no+start/audio.frames)/len(source['parts'])))
-                left = max(0,start-CONTEXT*audio.samplerate)
-                right = min(audio.frames,start+hop+CONTEXT*audio.samplerate)
-                audio.seek(left)
-                data = audio.read(right-left,dtype='float32',always_2d=True).mean(axis=1)
-                if not np.isfinite(data).all():
-                    raise ValueError('Invalid input audio')
-                # Only exact digital silence is skipped without a speech model.
-                if np.max(np.abs(data)) == 0:
-                    continue
-                factor = gcd(16000,audio.samplerate)
-                data = resample_poly(data,16000//factor,audio.samplerate//factor)
-                buffer = io.BytesIO()
-                sf.write(buffer,data,16000,format='WAV',subtype='PCM_16')
-                prompt = ('Transcribe audible speech verbatim in its original language. Do not translate. '
-                    'Ignore music and effects. Never invent speech. Return empty segments for no speech. '
-                    'Keep brief replies, interruptions, hesitant starts and one-word questions even at '
-                    'the edges. Split on speaker changes. Include the whole final word in each interval. '
-                    'Split into short utterances. Numeric start/end are seconds relative to this clip, '
-                    'not the whole movie. Mark uncertain words/utterances uncertain=true. '
-                    'In personNames list only personal names explicitly spoken in this clip, copied '
-                    'exactly from the segments without titles. Include standalone names, surnames '
-                    'and nicknames. Never infer a name from the role. Use [] when none are heard. '
-                    'language must be a BCP-47 language code, or und if unknown. '
-                    f'Language hint: {context.doc.get("sourceLanguage","auto")}. Clip duration: {(right-left)/audio.samplerate:.3f}s.')
-                payload = {'contents':[{'role':'user','parts':[{'text':prompt},
-                    {'inlineData':{'mimeType':'audio/wav','data':base64.b64encode(buffer.getvalue()).decode()}}]}],
-                    'generationConfig':{'responseMimeType':'application/json',
-                        'responseJsonSchema':response_schema(Transcript), 'temperature':0}}
-                response = context.generate(root,model,payload,audio_seconds=len(data)/16000)
-                result = parse_response(response,(right-left)/audio.samplerate)
-                for name in result.personNames:
-                    if 2 <= len(name) <= 100 and any(name in s.text for s in result.segments):
-                        person_names.add(name)
-                for seg in result.segments:
-                    a,b = left/audio.samplerate+seg.start,left/audio.samplerate+seg.end
-                    midpoint = (a+b)/2
-                    item = seg.model_dump()
-                    item.update(start=round(offset+a,3),end=round(offset+min(b,duration),3))
-                    if item['end'] <= item['start']:
+        file = root/'stems'/name
+        info = sf.info(file)
+        duration = info.frames / info.samplerate
+        stems.append((file, offset, duration))
+        offset += duration
+
+    def windows():
+        for part_no, (file, base, duration) in enumerate(stems):
+            with sf.SoundFile(file) as audio:
+                hop = WINDOW * audio.samplerate
+                for start in range(0, audio.frames, hop):
+                    if start and CONTEXT and audio.frames - start < audio.samplerate // 20:
+                        # The preceding window already includes this fractional tail.
+                        break
+                    context.check_stop()
+                    context.report(int(65*(part_no+start/audio.frames)/len(source['parts'])))
+                    left = max(0,start-CONTEXT*audio.samplerate)
+                    right = min(audio.frames,start+hop+CONTEXT*audio.samplerate)
+                    audio.seek(left)
+                    data = audio.read(right-left,dtype='float32',always_2d=True).mean(axis=1)
+                    if not np.isfinite(data).all():
+                        raise ValueError('Invalid input audio')
+                    # Only exact digital silence is skipped without a speech model.
+                    if np.max(np.abs(data)) == 0:
                         continue
-                    if start/audio.samplerate <= midpoint < min(duration,(start+hop)/audio.samplerate):
-                        segments.append(item)
-                    elif b - a >= 0.15:
-                        boundary_cues.append(item)
-                chunk_count += 1
-            offset += duration
+                    factor = gcd(16000,audio.samplerate)
+                    data = resample_poly(data,16000//factor,audio.samplerate//factor)
+                    buffer = io.BytesIO()
+                    sf.write(buffer,data,16000,format='WAV',subtype='PCM_16')
+                    prompt = ('Transcribe audible speech verbatim in its original language. Do not translate. '
+                        'Ignore music and effects. Never invent speech. Return empty segments for no speech. '
+                        'Keep brief replies, interruptions, hesitant starts and one-word questions even at '
+                        'the edges. Split on speaker changes. Include the whole final word in each interval. '
+                        'Split into short utterances. Numeric start/end are seconds relative to this clip, '
+                        'not the whole movie. Mark uncertain words/utterances uncertain=true. '
+                        'In personNames list only personal names explicitly spoken in this clip, copied '
+                        'exactly from the segments without titles. Include standalone names, surnames '
+                        'and nicknames. Never infer a name from the role. Use [] when none are heard. '
+                        'language must be a BCP-47 language code, or und if unknown. '
+                        f'Language hint: {context.doc.get("sourceLanguage","auto")}. Clip duration: {(right-left)/audio.samplerate:.3f}s.')
+                    payload = {'contents':[{'role':'user','parts':[{'text':prompt},
+                        {'inlineData':{'mimeType':'audio/wav','data':base64.b64encode(buffer.getvalue()).decode()}}]}],
+                        'generationConfig':{'responseMimeType':'application/json',
+                            'responseJsonSchema':response_schema(Transcript), 'temperature':0}}
+                    yield (payload, len(data)/16000, (right-left)/audio.samplerate,
+                           left/audio.samplerate, base, duration, start/audio.samplerate,
+                           min(duration, (start+hop)/audio.samplerate))
+
+    def recognize(window):
+        payload, seconds, clip_length, *timing = window
+        response = context.generate(root, model, payload, audio_seconds=seconds)
+        return parse_response(response, clip_length), timing
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        audit_inputs = pool.submit(prepare_audit, root, context, stems, offset)
+        for result, (origin, base, duration, low, high) in ordered_requests(windows(), recognize, context.check_stop):
+            for name in result.personNames:
+                if 2 <= len(name) <= 100 and any(name in s.text for s in result.segments):
+                    person_names.add(name)
+            for seg in result.segments:
+                a,b = origin+seg.start,origin+seg.end
+                midpoint = (a+b)/2
+                item = seg.model_dump()
+                item.update(start=round(base+a,3),end=round(base+min(b,duration),3))
+                if item['end'] <= item['start']:
+                    continue
+                if low <= midpoint < high:
+                    segments.append(item)
+                elif b - a >= 0.15:
+                    boundary_cues.append(item)
+            chunk_count += 1
+        prepared = audit_inputs.result()
     # The adjacent window may have missed a word or returned a timestamp outside
     # its clip. Only recover cues with no other speech at that position.
     for item in boundary_cues:
@@ -163,7 +182,7 @@ def transcribe(path, context):
             warnings.append('overlapping_utterances')
         unique.append(item)
     primary = unique
-    unique, audit = audit_source(root, context, stems, primary, offset, person_names)
+    unique, audit = audit_source(root, context, stems, primary, offset, person_names, prepared=prepared)
     event_counts = Counter(event['kind'] for event in audit['events'])
     if audit['status'] == 'unavailable':
         warnings.append('source_audit_unavailable')

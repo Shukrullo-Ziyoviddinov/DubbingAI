@@ -21,7 +21,7 @@ from app.services.navoiy_tts import (
 )
 from app.services.voice_manager import VOICE_STYLES,sample
 from app.services.gemini_client import AIError
-from app.services.take_selection import speech_summary
+from app.services.take_selection import letter_issues, speech_summary
 
 router=APIRouter(prefix='/api')
 
@@ -222,7 +222,7 @@ def get_dialogue(request: Request, doc=Depends(existing)):
     manifest = root / 'tts' / 'manifest.json'
     takes = {}
     synced = {}
-    if doc.get('ttsProvider') == 'navoiy' and manifest.is_file() and manifest.resolve() == manifest:
+    if manifest.is_file() and manifest.resolve() == manifest:
         takes = {i['segmentId']: i for i in json.loads(manifest.read_text(encoding='utf-8'))['segments']
                  if i.get('status') == 'done'}
         sync_file = root / 'sync' / 'manifest.json'
@@ -243,8 +243,10 @@ def get_dialogue(request: Request, doc=Depends(existing)):
         use_sync = bool(take.get('cacheKey') and sync.get('sourceKey') == take['cacheKey'])
         if summary and use_sync and sync.get('speechCheck'):
             check = sync['speechCheck']
-            if check['needsReview'] or not summary['needsReview']:
+            issues = letter_issues(check)
+            if issues or check['needsReview'] or not summary['needsReview']:
                 summary.update(check)
+                summary.update(letterIssues=issues, needsReview=bool(issues) or check['needsReview'])
         items.append(
             dict(
                 id=seg.get('id'),
@@ -274,8 +276,6 @@ def edit_dialogue_segment(segment_id: str, body: DialogueEdit, request: Request,
         raise HTTPException(404, 'Tarjima fayli topilmadi')
 
     provider = doc.get('ttsProvider') or 'gemini'
-    if body.newTake and provider != 'navoiy':
-        raise HTTPException(422, 'Yangi ijro faqat Navoiy TTS uchun mavjud')
     if body.voice is not None:
         if provider == 'navoiy':
             if body.voice not in all_navoiy_voices():

@@ -385,3 +385,42 @@ def test_enabled_navoiy_voice_pool_multi_speaker_casting(tmp_path, monkeypatch):
     assert assigned_multi['SPK_M2']['voice'] == custom_m['id']
     assert assigned_multi['SPK_F1']['voice'] == custom_f['id']
     assert assigned_multi['SPK_F2']['voice'] == 'navoiy_female_mature'
+
+
+@pytest.mark.parametrize('edit', [False, True])
+def test_reviewed_dialogue_overlaps_translation_and_rechecks_key(tmp_path, monkeypatch, edit):
+    from threading import Event
+    from app.workers import dubbing_worker as worker
+
+    root = _setup_workspace(tmp_path)
+    path = root / 'input/video.mp4'
+    script = root / 'translated/dialogue_uz.json'
+    lines = json.loads(script.read_text(encoding='utf-8'))['segments']
+    calls = []
+    rendered = Event()
+
+    def synthesize(**kwargs):
+        calls.append(kwargs['text'])
+        rendered.set()
+        return _make_wav_bytes(), {'durationSeconds': .5}
+
+    def translate(path, ctx, *, on_reviewed):
+        on_reviewed(lines[:1])
+        assert rendered.wait(10)
+        return {'segmentCount': 2}
+
+    monkeypatch.setattr(worker, '_warm_speech', lambda provider: None)
+    monkeypatch.setattr(worker, 'translate', translate)
+    monkeypatch.setattr(navoiy_tts, 'synthesize_navoiy_segment', synthesize)
+    ctx = SimpleNamespace(
+        doc={'ttsProvider': 'navoiy', 'voiceAssignments': {
+            speaker: {'voice': speaker, 'model': 'navoiy-tts'} for speaker in ['SPK_1', 'SPK_2']}},
+        results={'detecting_speakers': {'output': {'speakers': []}}},
+        check_stop=lambda: None, report=lambda pct: None)
+    assert worker.translate_and_warm(path, ctx)['earlySpeechCount'] == 1
+    if edit:
+        lines[0]['text'] = 'Yangi gap.'
+        script.write_text(json.dumps({'segments': lines}), encoding='utf-8')
+    assert tts.synthesize(path, ctx)['generatedCount'] == 2
+    assert len(calls) == (3 if edit else 2)
+    assert not ctx.early_speech

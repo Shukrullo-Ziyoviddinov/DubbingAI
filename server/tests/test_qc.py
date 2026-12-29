@@ -19,7 +19,11 @@ def _write_wav(path, seconds: float, amp: float = 0.05, sr: int = 24000, channel
 
 
 def _pcm_response(seconds: float = 0.8, sr: int = 24000) -> dict:
-    raw = b'\x01\x00' * int(round(seconds * sr))
+    frames = int(round(seconds * sr))
+    # Audible synthetic tone with a quiet tail, not a silent DC offset.
+    tone = 4000 * np.sin(np.arange(frames) * .06)
+    tone[-480:] = 0
+    raw = tone.astype('<i2').tobytes()
     return {
         'candidates': [
             {
@@ -112,6 +116,7 @@ def _setup_job_dir(tmp_path, bg_amp: float = 0.02):
 
 def test_qc_passes_and_repairs_only_problematic_segment(tmp_path, monkeypatch):
     from app.core.config import settings
+    monkeypatch.setattr(settings, 'tts_verification', 'off')
 
     monkeypatch.setattr(settings, 'gemini_qc_model', 'gemini-3.5-flash-lite')
     monkeypatch.setattr(settings, 'gemini_tts_model', 'gemini-2.5-flash-preview-tts')
@@ -119,7 +124,7 @@ def test_qc_passes_and_repairs_only_problematic_segment(tmp_path, monkeypatch):
 
     tts_repairs = []
 
-    def fake_generate(root, model, payload):
+    def fake_generate(root, model, payload, **kwargs):
         if 'responseJsonSchema' in payload.get('generationConfig', {}):
             return {
                 'candidates': [
@@ -130,7 +135,8 @@ def test_qc_passes_and_repairs_only_problematic_segment(tmp_path, monkeypatch):
                                 {
                                     'text': json.dumps(
                                         {
-                                            'segments': [
+                                            'segments': [dict(segmentId='seg_02', translationOk=True, pronunciationOk=True,
+                                                              emotionMatch=True, issues=[])] if tts_repairs else [
                                                 {'segmentId': 'seg_01', 'translationOk': True, 'pronunciationOk': True, 'emotionMatch': True, 'issues': []},
                                                 {'segmentId': 'seg_02', 'translationOk': True, 'pronunciationOk': False, 'emotionMatch': False, 'issues': ['flat_emotion']},
                                             ]

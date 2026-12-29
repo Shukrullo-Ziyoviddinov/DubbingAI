@@ -14,7 +14,7 @@ from app.core.config import settings
 from app.services.gemini_client import response_schema
 from app.services.synchronization import MAX_NATURAL_TEMPO, time_stretch
 from app.services.take_selection import speech_summary, worse_replacement
-from app.services.tts import build_tts_payload, decode_tts_audio, navoiy_request, update_take
+from app.services.tts import prepare_take, update_take
 
 
 class QualityControl(Protocol):
@@ -161,35 +161,18 @@ def _repair_segment(root: Path, context, seg: dict, perf: dict | None, voice: st
     sid = seg['id']
     tts_path = root / 'tts' / f'{sid}.wav'
     sync_path = root / 'sync/segments' / f'{sid}.wav'
-    provider = context.doc.get('ttsProvider') or settings.tts_provider
-    key = None
-    if provider == 'navoiy' or model == 'navoiy-tts':
-        from app.services.navoiy_tts import _dialogue_stem_files, extract_speaker_references, synthesize_navoiy_segment
-
-        refs = extract_speaker_references(root)
-        sp_id = (seg.get('speakerIds') or ['UNKNOWN'])[0]
-        assigned = {'gender': gender, 'ageGroup': age_group}
-        request, key = navoiy_request(seg, perf, voice, sp_id, refs, assigned, stems=_dialogue_stem_files(root))
-        # Replaying a deterministic failed take with the same seed is not a repair.
-        request['seed'] += 17
-        raw_wav, meta = synthesize_navoiy_segment(**request)
-        if meta.get('audioWarnings') or (meta.get('verification') or {}).get('needsReview'):
+    sp_id = (seg.get('speakerIds') or ['UNKNOWN'])[0]
+    assigned = {'gender': gender, 'ageGroup': age_group}
+    key, render = prepare_take(root, context, seg, perf, voice, model, sp_id, assigned, repair=True)
+    raw_wav, meta = render()
+    if meta.get('audioWarnings') or (meta.get('verification') or {}).get('needsReview'):
+        return False
+    manifest = root / 'tts/manifest.json'
+    if manifest.is_file() and 'stale_voice_assignment' not in issues:
+        takes = json.loads(manifest.read_text(encoding='utf-8'))['segments']
+        old = next((item for item in takes if item['segmentId'] == sid), {})
+        if worse_replacement(old, meta):
             return False
-        manifest = root / 'tts/manifest.json'
-        if manifest.is_file() and 'stale_voice_assignment' not in issues:
-            takes = json.loads(manifest.read_text(encoding='utf-8'))['segments']
-            old = next((item for item in takes if item['segmentId'] == sid), {})
-            if worse_replacement(old, meta):
-                return False
-    else:
-        payload, _ = build_tts_payload(seg, perf, voice, model, age_group=age_group)
-        if '3.' not in model:
-            fix_note = 'QC fix: pronounce every Uzbek word clearly and match the requested emotion naturally.'
-            if issues:
-                fix_note += ' Address: ' + '; '.join(issues[:3])
-            payload['contents'][0]['parts'][0]['text'] = fix_note + '\n' + payload['contents'][0]['parts'][0]['text']
-        resp = context.generate(root, model, payload)
-        raw_wav, meta = decode_tts_audio(resp)
     tmp_tts = tts_path.with_suffix('.tmp')
     tmp_tts.write_bytes(raw_wav)
     tmp_tts.replace(tts_path)
@@ -243,11 +226,15 @@ def check_quality(path: Path, context) -> dict:
 
     ai_verdicts = {}
     trans_list = translation.get('segments', [])
-    for idx in range(0, len(trans_list), 6):
-        context.check_stop()
-        context.report(int(60 * idx / max(1, len(trans_list))))
-        batch = trans_list[idx:idx + 6]
-        ai_verdicts.update(_ai_qc_batch(root, context, batch, emotions_by_id, sync_by_id))
+    from app.services.gemini_client import ordered_requests
+
+    def evaluate(batch):
+        return _ai_qc_batch(root, context, batch, emotions_by_id, sync_by_id)
+
+    batches = (trans_list[i:i+6] for i in range(0, len(trans_list), 6))
+    for idx, verdicts in enumerate(ordered_requests(batches, evaluate, context.check_stop)):
+        context.report(int(60 * idx * 6 / len(trans_list)))
+        ai_verdicts.update(verdicts)
 
     qc_dir = root / 'qc'
     qc_dir.mkdir(exist_ok=True)
@@ -325,7 +312,8 @@ def check_quality(path: Path, context) -> dict:
             if not verdict.emotionMatch:
                 issues.append('emotion_mismatch')
                 emotion_mismatch_count += 1
-                if not is_user_customized:
+                # Report emotion-only mismatches without spending another Gemini TTS call.
+                if not is_user_customized and (context.doc.get('ttsProvider') or settings.tts_provider) == 'navoiy':
                     needs_audio_repair = True
             issues.extend(verdict.issues)
 
@@ -375,9 +363,7 @@ def check_quality(path: Path, context) -> dict:
         mix_audio(path, context)
         mix_manifest = json.loads(mix_manifest_path.read_text(encoding='utf-8'))
         sync_by_id = {i['segmentId']: i for i in json.loads(sync_manifest_path.read_text(encoding='utf-8'))['segments']}
-        # Recheck a fresh Navoiy take instead of assuming that a new seed solved the issue.
-        recheck = [r for r in segment_reports if r['repaired']
-                   and tts_by_id[r['segmentId']].get('model') == 'navoiy-tts']
+        recheck = [r for r in segment_reports if r['repaired']]
         revised = json.loads(translation_path.read_text(encoding='utf-8'))
         revised_by_id = {s['id']: s for s in revised['segments']}
         for index in range(0, len(recheck), 6):

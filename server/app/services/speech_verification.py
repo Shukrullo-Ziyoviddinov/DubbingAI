@@ -1,8 +1,9 @@
-"""Offline Uzbek Wav2Vec2 CTC decoding and alignment on the CPU."""
+"""Offline Uzbek Wav2Vec2 CTC decoding and alignment."""
 import json
 from functools import lru_cache
 from itertools import groupby
 from pathlib import Path
+from threading import Lock
 
 import numpy as np
 
@@ -11,10 +12,10 @@ from app.services.pronunciation import compare_text, words
 
 
 def verifier_identity() -> tuple:
-    mode = settings.navoiy_verification
+    mode = settings.tts_verification or settings.navoiy_verification
     if mode == 'off':
         return ('off',)
-    folder = (ROOT / settings.navoiy_verifier_dir).resolve()
+    folder = (ROOT / (settings.tts_verifier_dir or settings.navoiy_verifier_dir)).resolve()
     files = [folder / name for name in ('config.json', 'vocab.json', 'model.safetensors')]
     if not all(path.is_file() for path in files):
         if mode == 'required':
@@ -58,7 +59,8 @@ def check_sync_audio(path, item):
     new_omission = (check['unitErrors'] > before and (
         check['missingWords'] or any(u['atEnd'] for u in check['omittedUnits'])
         or (check['omittedUnits'] and check['weakLetters'])))
-    check['needsReview'] = bool(new_omission or not check['aligned'] or not check['recognized'])
+    check['needsReview'] = bool(new_omission or check.get('letterIssues') or
+                                not check['aligned'] or not check['recognized'])
     return check
 
 
@@ -94,11 +96,29 @@ def align_letters(logp: np.ndarray, ids: list[int], blank: int) -> np.ndarray | 
 class UzbekVerifier:
     def __init__(self, model, vocab):
         self.model = model
+        self._inference_lock = Lock()
         self.vocab = vocab
         self.chars = {index: char for char, index in vocab.items() if len(char) == 1}
         self.blank = vocab['[PAD]']
         if self.blank != model.config.pad_token_id:
             raise ValueError('Uzbek CTC vocabulary and model disagree about blank ID')
+
+    def accelerate_for_job(self, resources):
+        """Keep one FP32 verifier on the GPU only during the current job."""
+        import torch
+
+        if settings.audio_device == 'cpu' or not torch.cuda.is_available():
+            return
+        size = sum(p.numel() * p.element_size() for p in self.model.parameters())
+        if torch.cuda.mem_get_info()[0] < size + 1536 * 2**20:
+            return
+        try:
+            self.model.to('cuda')
+        except torch.cuda.OutOfMemoryError:
+            self.model.cpu()
+            torch.cuda.empty_cache()
+            return
+        resources.callback(self.model.cpu)
 
     def check(self, mono16k: np.ndarray, expected: str) -> dict:
         import torch
@@ -107,14 +127,19 @@ class UzbekVerifier:
         # independent transcription on the expected line or a language model prompt.
         samples = np.pad(mono16k, 1600)
         samples = (samples - samples.mean()) / np.sqrt(samples.var() + 1e-7)
-        with torch.inference_mode():
-            logits = self.model(torch.from_numpy(samples).float()[None, :]).logits[0]
+        with self._inference_lock, torch.inference_mode():
+            inputs = torch.from_numpy(samples).float()[None, :]
+            try:
+                logits = self.model(inputs.to(self.model.device)).logits[0]
+            except torch.cuda.OutOfMemoryError:
+                self.model.cpu()
+                torch.cuda.empty_cache()
+                logits = self.model(inputs).logits[0]
             logp = logits.float().log_softmax(-1).cpu().numpy()
         return self.compare(logp, expected)
 
     def compare(self, logp: np.ndarray, expected: str) -> dict:
         greedy = ''.join(self.chars.get(k, '') for k, _ in groupby(logp.argmax(axis=1)))
-        report = compare_text(expected, greedy.replace('|', ' '))
         script = words(expected)
         encoded = '|'.join(script)
         ids = []
@@ -129,11 +154,17 @@ class UzbekVerifier:
             for idx, (char, prob) in enumerate(zip(encoded, peaks)):
                 if not char.isalpha():
                     continue
+                # G and O alone are not evidence for the Uzbek G‘ and O‘.
+                # The CTC vocabulary represents the second part separately.
+                if char in 'og' and encoded[idx+1:idx+2] == "'":
+                    prob = min(prob, peaks[idx+1])
+                    char += "'"
                 evidence.append(float(prob))
                 if prob < .02:
                     word_idx = encoded.count('|', 0, idx)
                     weak.append(dict(word=script[word_idx], wordIndex=word_idx,
                                      letter=char, position=idx - encoded.rfind('|', 0, idx)))
+        report = compare_text(expected, greedy.replace('|', ' '), weak_letters=weak)
         report.update(alignment=round(float(np.mean(evidence)), 4) if evidence else None,
                       weakLetters=weak, aligned=peaks is not None)
         return report

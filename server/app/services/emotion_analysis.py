@@ -101,9 +101,10 @@ def analyze(path,context):
         offset+=duration
     groups=batches(transcript['segments'])
     performances=[]
-    for index,group in enumerate(groups):
-        context.check_stop()
-        context.report(int(100*index/max(1,len(groups))))
+    from app.services.gemini_client import ordered_requests
+
+    def analyze_group(group):
+        items = []
         start=max(0,group[0]['start']-.5)
         end=min(offset,max(s['end'] for s in group)+.5)
         audio=read_clip(files,start,end)
@@ -155,7 +156,12 @@ def analyze(path,context):
             item['events']=[dict(kind=e.kind,start=round(start+e.start,3),end=round(start+e.end,3)) for e in performance.events]
             item['frames']=image_files
             item['manualReviewRequired']=True
-            performances.append(item)
+            items.append(item)
+        return items
+
+    for index, items in enumerate(ordered_requests(groups, analyze_group, context.check_stop)):
+        performances.extend(items)
+        context.report(int(100*(index+1)/len(groups)))
     result=dict(performances=performances,model=settings.gemini_analysis_model,manualReviewRequired=True)
     temporary=output/'emotions.tmp'
     temporary.write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')

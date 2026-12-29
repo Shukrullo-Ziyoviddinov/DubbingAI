@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import time
+from concurrent.futures import ThreadPoolExecutor
 from app.services.audio_extraction import extract
 from app.services.separation_service import separate
 from app.services.transcription import transcribe
@@ -82,12 +83,58 @@ def manifest(path, context):
             "blockListSha256": digest.hexdigest()}
 
 
+def _warm_speech(provider):
+    from app.services.speech_verification import get_verifier, verifier_identity
+    get_verifier(verifier_identity())
+    if provider == 'navoiy':
+        from app.services.navoiy_runtime import load_navoiy_tts
+        load_navoiy_tts()
+
+
+def translate_and_warm(path, context):
+    """Overlap local weight loading with translation, preserving dialogue order."""
+    from app.core.config import settings
+
+    from threading import Event
+    from app.services.tts import render_reviewed_lines
+    from app.workers.pipeline import Paused
+
+    provider = context.doc.get('ttsProvider') or settings.tts_provider
+    fresh_local = provider == 'navoiy' and not (path.parent.parent/'tts').exists()
+    context.early_speech = {}
+    finished = Event()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        preload = pool.submit(_warm_speech, provider)
+        pending = []
+
+        def enqueue(lines):
+            if len(pending) < 3 and not finished.is_set():
+                pending.append(pool.submit(render_reviewed_lines, path, context, lines, finished))
+
+        try:
+            result = translate(path, context, on_reviewed=enqueue if fresh_local else None)
+        finally:
+            finished.set()
+        for task in [preload, *pending]:
+            try:
+                task.result()
+            except Paused:
+                raise
+            except Exception as exc:
+                # The normal stage can still use its disk cache or retry the
+                # missing line with the final voice assignment.
+                log.warning('Speech preparation failed (%s)', type(exc).__name__)
+    if context.early_speech:
+        result['earlySpeechCount'] = len(context.early_speech)
+    return result
+
+
 PREPARATION = (Stage("verifying", verify, weight=99), Stage("manifest", manifest))
 STAGES = (*PREPARATION, Stage("extracting_audio", extract, weight=400),
           Stage("separating_dialogue", separate, weight=1500),
           Stage("transcribing", transcribe, weight=500), Stage('extracting_frames',extract_frames,weight=300),
           Stage('detecting_speakers',detect,weight=500),Stage('analyzing_emotions',analyze,weight=500),
-          Stage('translating',translate,weight=500),Stage('assigning_voices',assign,weight=100),
+          Stage('translating',translate_and_warm,weight=500),Stage('assigning_voices',assign,weight=100),
           Stage('synthesizing_tts',synthesize,version=3,weight=800),Stage('synchronizing_audio',align_speech,weight=500),
           Stage('mixing_audio',mix_audio,weight=400),Stage('checking_quality',check_quality,weight=400),
           Stage('exporting_video',export_video,weight=300))

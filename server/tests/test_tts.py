@@ -2,6 +2,7 @@ import base64
 import json
 from types import SimpleNamespace
 
+import numpy as np
 import mongomock
 import pytest
 
@@ -11,8 +12,11 @@ from app.services.tts import build_tts_payload, build_tts_prompt, decode_tts_aud
 from test_api import client
 
 
-def _pcm_response(frames: int = 2400) -> dict:
-    raw = b'\x01\x00' * frames
+def _pcm_response(frames: int = 24000) -> dict:
+    # Audible synthetic tone with a quiet tail, not a silent DC offset.
+    tone = 4000 * np.sin(np.arange(frames) * .06)
+    tone[-480:] = 0
+    raw = tone.astype('<i2').tobytes()
     return {
         'candidates': [
             {
@@ -135,7 +139,9 @@ def test_decode_tts_audio_rejects_incomplete():
     assert meta['durationSeconds'] == 0.2
 
 
-def test_tts_cache_and_granular_voice_invalidation(tmp_path):
+def test_tts_cache_and_granular_voice_invalidation(tmp_path, monkeypatch):
+    from app.core.config import settings
+    monkeypatch.setattr(settings, 'tts_verification', 'off')
     video = _setup_workspace(tmp_path)
     calls = []
 
@@ -179,7 +185,9 @@ def test_tts_cache_and_granular_voice_invalidation(tmp_path):
     assert calls == ['Zephyr']
 
 
-def test_tts_retries_only_failed_segments(tmp_path):
+def test_tts_retries_only_failed_segments(tmp_path, monkeypatch):
+    from app.core.config import settings
+    monkeypatch.setattr(settings, 'tts_verification', 'off')
     video = _setup_workspace(tmp_path)
     calls = []
     fail_second = True
@@ -257,3 +265,64 @@ def test_tts_endpoints_and_voice_change_unset(client):
         assert retry.json()['status'] == 'queued'
     finally:
         main.app.state.store.remove(uid)
+
+
+def test_gemini_retry_verifies_lexicon_and_caches_selected_take(tmp_path, monkeypatch):
+    from app.core.config import settings
+    from app.services import speech_verification, take_selection
+    from app.services.pronunciation import compare_text
+
+    video = _setup_workspace(tmp_path)
+    script = tmp_path / 'translated/dialogue_uz.json'
+    segment = dict(id='a', text='Qodir, Smith keldi.', start=0, end=1, speakerIds=['A'])
+    script.write_text(json.dumps(dict(segments=[segment])))
+    lexicon = tmp_path / 'words.json'
+    lexicon.write_text(json.dumps({'Smith': 'Smit'}))
+    monkeypatch.setattr(settings, 'tts_lexicon', lexicon)
+    monkeypatch.setattr(settings, 'gemini_tts_max_takes', 2)
+    monkeypatch.setattr(speech_verification, 'verifier_identity', lambda: ('local',))
+    monkeypatch.setattr(take_selection, 'delivery_features', lambda _: {})
+    requests = []
+
+    def check(audio, expected):
+        assert len(audio) == 16000 and expected == 'Qodir, Smit keldi.'
+        heard = 'Kodir, Smit keldi.' if len(requests) == 1 else expected
+        return dict(compare_text(expected, heard), alignment=.98, aligned=True, weakLetters=[])
+
+    monkeypatch.setattr(speech_verification, 'get_verifier', lambda _: SimpleNamespace(check=check))
+
+    def generate(root, model, payload, **options):
+        requests.append((payload, options))
+        return _pcm_response()
+
+    ctx = SimpleNamespace(doc=dict(ttsProvider='gemini', voiceAssignments={
+        'A':dict(voice='Kore', model='gemini-3.8-flash-tts')}), report=lambda _: None,
+        check_stop=lambda: None, generate=generate)
+    synthesize(video, ctx)
+    saved = json.loads((tmp_path/'tts/manifest.json').read_text())['segments'][0]
+    assert saved['scriptText'] == segment['text'] and saved['spokenText'] == 'Qodir, Smit keldi.'
+    span = saved['verification']['spans'][0]
+    assert span['selectedIndex'] == 1 and span['candidates'][0]['speech']['letterIssues']
+    assert not take_selection.speech_summary(saved)['needsReview']
+    first, retry = [payload['contents'][0]['parts'][0] for payload, _ in requests]
+    assert first['text'] == retry['text'] == 'Qodir, Smit keldi.'
+    assert 'articulate names' in first['speechMetadata']['style']
+    assert 'clear word endings' in retry['speechMetadata']['style']
+    assert requests[0][1] != requests[1][1]
+    assert synthesize(video, ctx)['cachedCount'] == 1 and len(requests) == 2
+    segment['takeRevision'] = 1
+    script.write_text(json.dumps(dict(segments=[segment])))
+    assert synthesize(video, ctx)['generatedCount'] == 1
+    assert len(requests) == 3 and requests[2][1] != requests[1][1]
+
+
+def test_silent_take_cannot_replace_audible_take(monkeypatch):
+    from app.services.take_selection import select_wav
+    good = decode_tts_audio(_pcm_response(2400))
+    response = _pcm_response()
+    response['candidates'][0]['content']['parts'][0]['inlineData']['data'] = base64.b64encode(bytes(48000)).decode()
+    silent = decode_tts_audio(response)
+    wav, meta = select_wav(lambda i: [good, silent][i], 'Assalomu alaykum.', ('off',), 1, {}, 2)
+    assert wav == good[0] and meta['retries'] == 1 and 'speech_too_short' in meta['audioWarnings']
+    with pytest.raises(ValueError, match='No audible'):
+        select_wav(lambda i: silent, 'Salom.', ('off',), 1, {}, 2)

@@ -324,15 +324,16 @@ def _original_files(root, context, stems):
     return originals
 
 
-def audit_source(root, context, stems, primary, duration, person_names=()):
+def prepare_audit(root, context, stems, duration):
+    """Find speech regions independently while the remote transcript is pending."""
     mode = settings.transcript_audit
     path = (ROOT / settings.transcript_whisper_path).resolve()
     if mode == 'off' or duration <= 0:
-        return primary, dict(status='off', events=[])
+        return 'off'
     if not path.is_file() or not find_spec('whisper') or not find_spec('silero_vad'):
         if mode == 'required':
             raise RuntimeError('Install openai-whisper, silero-vad and the local Whisper weights')
-        return primary, dict(status='unavailable', events=[])
+        return 'unavailable'
 
     original = _original_files(root, context, stems)
     listener = LocalListener(path)
@@ -362,6 +363,16 @@ def audit_source(root, context, stems, primary, duration, person_names=()):
                     continue
                 if not any(overlap(region, s) for s in detected):
                     original_only.append(region)
+
+    return path, listener, original, regions, original_only
+
+
+def audit_source(root, context, stems, primary, duration, person_names=(), *, prepared=None):
+    if prepared is None:
+        prepared = prepare_audit(root, context, stems, duration)
+    if isinstance(prepared, str):
+        return primary, dict(status=prepared, events=[])
+    path, listener, original, regions, original_only = prepared
 
     def listen_again(candidate, files, code, pad):
         context.check_stop()

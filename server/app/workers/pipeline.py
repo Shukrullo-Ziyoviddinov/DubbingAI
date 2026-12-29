@@ -2,6 +2,7 @@
 import gc
 import sys
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, UTC, timedelta
 from typing import Callable
@@ -44,6 +45,7 @@ class Pipeline:
         self.total = sum(stage.weight for stage in stages)
         self.results = {}
         self.completed = 0
+        self.rejected_timing_takes = set()
         self.stage = stages[0]
 
     def save(self, **fields):
@@ -105,6 +107,8 @@ class Pipeline:
             # A changed or unfinished stage invalidates all downstream results.
             previous = {}
             attempt = self.doc.get("attempt", 0) if self.doc.get("attemptStage") == stage.name else 0
+            started = time.perf_counter()
+            self.render_stats = {}
             while True:
                 self.report(0, currentStage=stage.name, stageResults=self.results,
                             attemptStage=stage.name, attempt=attempt + 1, retryAt=None)
@@ -123,7 +127,10 @@ class Pipeline:
                         self.check_stop()
                         time.sleep(.25)
                         self.save(attempt=attempt)
-            self.results[stage.name] = dict(version=stage.version, output=output, finishedAt=now())
+            self.results[stage.name] = dict(version=stage.version, output=output, finishedAt=now(),
+                                            elapsedSeconds=round(time.perf_counter() - started, 3))
+            if self.render_stats:
+                self.results[stage.name]['navoiy'] = self.render_stats
             self.report(100, stageResults=self.results, attempt=0, attemptStage=None)
             self.completed += stage.weight
             gc.collect()
@@ -162,7 +169,8 @@ class Pipeline:
     def run(self, prepare):
         try:
             try:
-                self.execute(*prepare())
+                with ExitStack() as self.resources:
+                    self.execute(*prepare())
             except (Paused, PyMongoError):
                 raise
             except Exception as exc:

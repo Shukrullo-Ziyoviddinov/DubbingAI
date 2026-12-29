@@ -557,7 +557,7 @@ def _reassign_gender_mismatched_segments(
 
 
 def _merge_breath_groups(segments: list[dict], max_gap: float = 0.55, max_duration: float = 10.0) -> list[dict]:
-    """Merge consecutive short same-speaker cues into natural breath groups for smooth TTS prosody."""
+    """Join a split clause, never two turns just because one of them is short."""
     if len(segments) <= 1:
         return segments
     merged: list[dict] = [dict(segments[0])]
@@ -566,26 +566,30 @@ def _merge_breath_groups(segments: list[dict], max_gap: float = 0.55, max_durati
         prev_sids = prev.get('speakerIds') or []
         cur_sids = cur.get('speakerIds') or []
         gap = float(cur['start']) - float(prev['end'])
-        prev_dur = float(prev['end']) - float(prev['start'])
-        cur_dur = float(cur['end']) - float(cur['start'])
         combined_dur = float(cur['end']) - float(prev['start'])
         prev_text = str(prev.get('text') or '').strip()
         cur_text = str(cur.get('text') or '').strip()
-        same_speaker = bool(prev_sids and cur_sids and prev_sids[0] == cur_sids[0])
+        same_speaker = (len(prev_sids) == 1 and prev_sids == cur_sids
+                        and prev_sids[0] not in (None, '', 'UNKNOWN'))
         same_lang = prev.get('language') == cur.get('language')
-        unfinished_clause = bool(prev_text and prev_text[-1] not in '.!?…')
+        # A turn detector can assign both sides of a phone call the same ID.
+        # Require positive evidence of continuation, even for that same voice.
+        continuation = (prev_text and cur_text and cur_text[0].islower()
+                        and (prev_text[-1].isalnum() or prev_text.endswith(',')))
         if (
             same_speaker
             and same_lang
             and 0.0 <= gap <= max_gap
             and combined_dur <= max_duration
             and len(prev_text) + len(cur_text) + 1 <= 220
-            and (unfinished_clause or prev_dur <= 2.4 or cur_dur <= 2.4)
+            and continuation
+            and not any(s.get('uncertain') or s.get('speakerUncertain') for s in (prev, cur))
         ):
             prev['end'] = cur['end']
             prev['text'] = f'{prev_text} {cur_text}'.strip()
-            prev['uncertain'] = bool(prev.get('uncertain') or cur.get('uncertain'))
-            prev['speakerUncertain'] = bool(prev.get('speakerUncertain') or cur.get('speakerUncertain'))
+            prev['sourceSegmentIds'] = [
+                *prev.get('sourceSegmentIds', [prev['id']]), *cur.get('sourceSegmentIds', [cur['id']])
+            ]
         else:
             merged.append(dict(cur))
     return merged

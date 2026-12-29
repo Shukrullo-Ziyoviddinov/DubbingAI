@@ -104,5 +104,11 @@ def load_navoiy_tts():
     if set(incompatible.missing_keys).intersection(dict(llm.named_parameters())):
         raise RuntimeError('Incomplete Navoiy TTS weights for this CosyVoice2 model')
     llm.eval()
+    from app.services.navoiy_acceleration import cache_reference, enable_decode_graph, enable_flow_graph
+    cache_reference(model.frontend)
+    if use_fp16 and settings.navoiy_cuda_graph:
+        enable_decode_graph(llm)
+        if settings.navoiy_flow_graph:
+            enable_flow_graph(getattr(model.model.flow, "decoder", None))
 
     return model

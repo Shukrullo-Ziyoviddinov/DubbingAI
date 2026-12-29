@@ -74,7 +74,70 @@ ularning vaqtini saqlaydi. `restored_name` yozuvidagi `referenceStart`
 qaysi replikaga tayanilganini soniyalarda ko‘rsatadi. `name_conflict`
 yozuvlarida variantlar va o‘zgartirish kiritilmagani sababi beriladi.
 
+## Gemini bilan kino dialoglarini tarjima qilish
+
+Yangi vazifada bir odamga tegishli deb belgilangan qisqa savol va javob
+alohida qoladi. Bir gapning ishonchli davomi birlashtirilsa,
+`transcripts/speakers.json` ichidagi `sourceSegmentIds` asl replikalarni ko‘rsatadi.
+Bu qoida transkripsiyada allaqachon bitta replikaga yozilgan ikki ovozni ajratmaydi.
+
+Tarjima sahnadagi pauza va gap chegaralariga qarab guruhlanadi. Har guruh uchun
+Gemini avval dialog yozadi, keyin uni asl suhbat bilan solishtirib tahrirlaydi.
+Ikkala bosqich ham oldingi va keyingi replikalarni ko‘radi. Murojaatni saqlash uchun
+oldingi tahrirlangan matndan misollar beriladi. Oldindan ma’lum ism va atamalarni
+`translated/glossary.json` faylida `source`, `target` va `kind` maydonlari bilan
+JSON ro‘yxati sifatida berish mumkin. `kind` qiymati `name`, `term` yoki `phrase`.
+
+`translated/dialogue_uz.json` ichida `needsReview` belgilangan gaplarni asl nutq
+bilan solishtiring. `source_uncertain` asl matn noaniqligini, `interruption_reworded`
+bo‘lingan gap tahrirda o‘zgarganini, `check_address` murojaat almashganini bildiradi.
+`review_edit_rejected` bo‘lsa, tahrirda ism, summa yoki bo‘lingan gap yo‘qolishi
+mumkinligi sababli birinchi variant saqlangan. Inglizcha matnda inkor va raqam
+bilan yozilgan butun pul miqdorlari ham tekshiriladi. Bu ogohlantirishlar
+taxminiy. Masalan, ritorik savol o‘zbekchada undovga aylanishi mumkin.
+
+## Dublyaj vaqtini qisqartirish
+
+`GEMINI_PARALLEL_REQUESTS=3` bir vaqtda javob kutiladigan mustaqil so‘rovlar
+sonini belgilaydi (1–4). 1 qiymati bilan ular ketma-ket bajariladi.
+`GEMINI_MIN_INTERVAL_SECONDS` so‘rovlarni boshlash orasidagi eng kam vaqt.
+Bir xil so‘rov bir marta yuboriladi. 429 javobidan keyin navbatda turgan
+so‘rovlar to‘xtatiladi. Avval yuborilgan so‘rovlar yakunlanishi mumkin.
+
+Transkripsiya, emotsiya tahlili, Gemini TTS va yakuniy ovoz tekshiruvi
+mustaqil bo‘laklarda ishlaydi. Natijalar video tartibida yoziladi. Tarjima
+avvalgi suhbat, murojaat va lug‘atga bog‘liq bo‘lgani uchun ketma-ket qoladi.
+Shu vaqtda mahalliy ovoz modellari xotiraga yuklanadi.
+Yangi Navoiy ishida tarjimaning dastlabki uch guruhidan 24 tagacha tekshirilgan
+replika qolgan guruhlar tarjima qilinayotganda ovozlanishi mumkin. Yakuniy
+sozlamalar va matn mos tushgandagina shu audio ishlatiladi. Bunday replikalar
+soni tarjima natijasidagi `earlySpeechCount` maydonida ko‘rsatiladi. Navoiy ovoz yaratishda
+bitta videokartadan navbat bilan foydalanadi.
+
+`GEMINI_CUDA_VERIFIER=true` Gemini yaratgan ovozni mahalliy tekshirishda
+videoxotira yetarli bo‘lsa GPU ishlatadi. Sozlamalarni o‘zgartirgach,
+worker jarayonini qayta ishga tushiring. Tezlikni solishtirganda
+`stageResults` ichidagi `elapsedSeconds` va `synthesizing_tts.output.cachedCount`
+qiymatlarini birga tekshiring. Eski ishning tayyor audio fayllarini qayta ishlatish
+yangi videoning ovozlash vaqtini ko‘rsatmaydi.
+
 ## Navoiy bilan ovozlash
+
+Navoiy bir xil ovoz namunasining xususiyatlarini xotirada saqlaydi.
+NVIDIA kartasida CosyVoice2 dekoderi odatda CUDA Graph bilan ishlaydi.
+Mos kelmagan yoki uzun replikalar odatiy dekoderga qaytadi.
+Ovoz yaratishda bir replikadagi takroriy hisoblar bir xil CUDA Graph orqali
+bajariladi. Har bir yangi replika uchun alohida hisob boshlanadi. Barcha
+diffuziya qadamlari saqlanadi. Faqat shu qismni o‘chirish uchun
+`NAVOIY_FLOW_GRAPH=false` ni belgilang.
+Ikkala tezlashtirishni o‘chirish uchun `.env` faylida `NAVOIY_CUDA_GRAPH=false`
+deb yozib, worker jarayonini qayta ishga tushiring. Ijrolar soni va talaffuz
+tekshiruvi o‘zgarmaydi. Har bir tugagan bosqichning davomiyligi soniyalarda
+`stageResults.<bosqich>.elapsedSeconds` maydoniga yoziladi.
+Shu yerda `navoiy` maydoni ovozlangan satrlar, barcha urinishlar va ularga
+ketgan vaqtni ko‘rsatadi. Birinchi satrdan keyin videoxotira yetarli bo‘lsa,
+talaffuz tekshiruvi ham CUDA orqali FP32 aniqlikda bajariladi. Uni faqat
+protsessorda bajarish uchun `NAVOIY_CUDA_VERIFIER=false` deb belgilang.
 
 Ovoz generatsiyasi menyusida **Navoiy TTS (Lokal, bepul)** ni tanlang. Ovoz kompyuterda
 yaratiladi. Transkripsiya, tarjima, ijro tahlili va AI sifat tekshiruvi uchun loyiha
@@ -90,7 +153,9 @@ Talaffuzni tekshirish uchun `temp/<jobId>` ichidagi fayllarni solishtiring.
 
 - `translated/dialogue_uz.json` yakuniy dialogni saqlaydi. Vaqt uchun qisqartirilgan
   matnning oldingi varianti `beforeTimingEdit` maydonida qoladi.
-- `tts/manifest.json` ichidagi `spokenText` modelga berilgan matnni ko‘rsatadi.
+- `tts/manifest.json` ichidagi `spokenText` kutilgan talaffuz matnini ko‘rsatadi.
+  Agar qayta o‘qishda harf registri o‘zgarsa, variantdagi `modelText` modelga
+  berilgan shaklni saqlaydi. Tarjima va subtitrlar o‘zgarmaydi.
   `retries` qayta urinishlar soni, `audioWarnings` esa ovozdagi ehtimoliy muammolar.
   Bu tekshiruv har bir so‘z to‘g‘ri aytilganini kafolatlamaydi.
 - `sync/manifest.json` dagi `tempo` tezlik koeffitsiyenti. `1.0` tabiiy tezlikni,
@@ -98,7 +163,52 @@ Talaffuzni tekshirish uchun `temp/<jobId>` ichidagi fayllarni solishtiring.
   qancha vaqt qo‘shilganini, `overflowSeconds` esa replikaga ajratilgan vaqtdan qancha
   oshilganini ko‘rsatadi. `needsReview` belgilangan joylarni tinglab tekshiring.
 
-### Navoiy talaffuzini lokal tekshirish
+## Navoiy va Gemini TTS uchun umumiy sifat nazorati
+
+### Gemini TTS ijrosini sahnaga moslash
+
+Gemini uchun `gemini_prosody.py` ajratilgan asl nutqdan ohangning ko‘tarilishi yoki
+pasayishi, ovoz kuchi, ritm va sukutlarni lokal baholaydi. Yonma-yon replikalardan
+savol, javob va bo‘lingan fikrga oid qisqa ko‘rsatma tanlanadi. Qo‘shni gaplarning
+matni va asl ovoz shu sababli TTS xizmatiga yuborilmaydi.
+
+Gemini 3.8 bir replikani bitta so‘rovda oladi. Ohang o‘zgarishi `speechMetadata.style`
+orqali beriladi. Urg‘u uchun tanlangan so‘z faqat ovozlash so‘rovida katta harflar
+bilan yoziladi. Nafas, kulgi va yig‘i belgilari ijro tahlili yoki tasdiqlangan
+matn belgilaridan olinadi. Sukutning o‘zi nafas hisoblanmaydi. Tarjimada so‘z
+tartibi o‘zgarishi sababli urg‘u va pauzaning joyi taxminiy.
+
+`tts/manifest.json` faylidagi `prosody` maydoni lokal tahlilni, `speechStyle`
+esa Gemini 3.8 ga berilgan ohangni ko‘rsatadi. Emotsiya mos kelmasligi sifat
+hisobotida belgilanadi. Faqat shu sabab bilan yangi Gemini ijrosi yaratilmaydi.
+
+### Ijro va talaffuzni tekshirish
+
+Ikkala xizmat bir xil talaffuz lug‘ati va lokal tekshiruvdan foydalanadi.
+Gemini TTS ovoz hosil qilish uchun matnni Google xizmatiga yuboradi.
+Navoiy ovozni lokal yaratadi. Gemini avval bitta ijro oladi. Ovozda uzilish
+yoki talaffuzda shubha aniqlansa, sukut bo‘yicha yana bir marta urinadi.
+Qo‘shimcha so‘rovlar ham API limitidan foydalanadi. Vaqtga moslab qisqartirish,
+yakuniy sifat nazorati va qo‘lda tanlangan yangi ijro alohida so‘rovlar bo‘lishi mumkin.
+Tarmoq xatosi yoki noma’lum natijani yangi ijro sifatida takrorlamaydi.
+
+Umumiy sozlamalar `TTS_VERIFICATION`, `TTS_VERIFIER_DIR`, `TTS_LEXICON`.
+Ular berilmasa, quyidagi eski `NAVOIY_*` qiymatlari ikkala xizmatga ham qo‘llanadi.
+`GEMINI_TTS_MAX_TAKES=2` bir ovozlash bosqichidagi urinishlar sonini 1 dan
+5 gacha chegaralaydi. 1 qiymatida avtomatik qo‘shimcha ijro olinmaydi.
+
+### Yangi ovoz xizmatini ulash
+
+`app/services/tts.py` ichidagi `prepare_take` dastlabki ijro, vaqtga moslash
+va qayta ijro uchun bitta kirish nuqtasi. Yangi modul `SpeechProvider.prepare`
+orqali `TakeRequest` oladi va matn, kesh parametrlari hamda WAV va ijro
+ma’lumotlarini qaytaruvchi funksiyani beradi. Butun replikani WAV shaklida
+oladigan xizmatlar `take_selection.select_wav` dan foydalanishi mumkin.
+Ovoz tanlash, API kaliti, tariflar, so‘rov shakli va qayta urinish limitlari
+xizmatga xos. Yangi xizmat uchun `_adapter`, sozlamalar, vazifa sxemasi,
+ovozlar ro‘yxati va interfeysdagi tanlovni ham yangilang.
+
+### Lokal tekshiruv
 
 Bu kompyuterda tekshiruvchi `ai_models/uzbek-ctc` papkasiga o‘rnatiladi. Boshqa
 kompyuterga ko‘chirganda `server` ichidan quyidagi buyruqni bajaring.
@@ -110,19 +220,23 @@ kompyuterga ko‘chirganda `server` ichidan quyidagi buyruqni bajaring.
 Skript [o‘zbekcha Wav2Vec2 modelining](https://huggingface.co/AlexAnoshka/wav2vec2-xls-r-uzbek-cv8)
 belgilangan versiyasini yuklaydi (taxminan 1,26 GB) va fayllarning SHA-256
 qiymatlarini solishtiradi. Mavjud to‘g‘ri fayllar qayta yuklanmaydi.
-Tekshiruv CPU da ishlaydi va internetga ovoz jo‘natmaydi. Loyihaning avvaldan
+Tekshiruv kompyuterning o‘zida ishlaydi va internetga ovoz jo‘natmaydi. Loyihaning avvaldan
 mavjud Gemini bosqichlari alohida ishlaydi.
 
-1. Navoiy bir xil qahramon va ijro ko‘rsatmasi bilan kamida ikki variantni sinaydi.
-   Tushib qolgan tovush, shubhali so‘z, uzilish yoki vaqt muammosida qo‘shimcha
-   urinish mumkin. Uzoq replikani qayta o‘qishda ikki tugallangan gap alohida
-   yozilishi mumkin. Har bir variant butun matn bilan solishtiriladi.
+1. Navoiy bir xil ovoz bilan kamida ikki variantni sinaydi. Tovush tushsa yoki
+   undosh almashsa, ko‘pi bilan besh marta o‘qiydi. Betaraf ohangdagi gapda
+   Q yoki G‘ noaniq chiqsa, qo‘shimcha ohang ko‘rsatmasisiz ham sinaydi.
+   Uzoq replikalarda tugallangan gaplarni alohida tekshirishi mumkin.
+   Har bir variant o‘sha bo‘lakning to‘liq matni bilan solishtiriladi.
 2. Tekshiruvchi avval ovozdan mustaqil matn chiqaradi. Keyin harflar ovozning
    qaysi qismiga mos tushishini baholaydi. So‘zlarning to‘liqligi, pauza va
    davomiylik, namuna ovoziga o‘xshashlik, asl ovozdagi ohang va kuch o‘zgarishi
    tanlovga ta’sir qiladi. Bu baho aktyor mahoratini o‘lchamaydi. Ayniqsa ism,
    qisqa undov yoki tez gapda nutqni tanish modeli adashishi mumkin.
-3. **Dialoglar** ichida shubhali replikalarni saralab, ularni tinglang.
+3. Tezlatilgan ovozda tovushlar noaniq chiqsa, mos keladigan hollarda
+   ikkinchi usul ham sinaladi. U faqat vaqt chegarasiga sig‘sa va matn bilan
+   farq kamaysa tanlanadi.
+4. **Dialoglar** ichida shubhali replikalarni saralab, ularni tinglang.
    **Yangi ijro uchun belgilash** va keyin **Qayta ovozlashtirish (TTS)** orqali
    matnni saqlab, yangi variant oling. O‘zgarmagan, avval shu sozlamalarda
    tayyorlangan replikalar keshdan olinadi. Birinchi yangilashda eski formatdagi
@@ -136,13 +250,15 @@ yoki tinish belgisi qo‘shmang. Bo‘sh lug‘at uchun `{}` ishlating.
 | `.env` parametri | Vazifasi |
 | --- | --- |
 | `NAVOIY_VERIFICATION=auto` | Model o‘rnatilganida tekshiradi. Topilmasa hisobotda ogohlantiradi. `required` model bo‘lmasa ishni to‘xtatadi, `off` tekshiruvni o‘chiradi. |
-| `NAVOIY_MAX_TAKES=3` | Bir ijro bo‘lagi uchun 2 dan 5 gacha urinish. Jim yoki buzilgan ovozlar ham hisoblanadi. |
+| `NAVOIY_MAX_TAKES=5` | Bir ijro bo‘lagi uchun 2 dan 5 gacha urinish. Jim yoki buzilgan ovozlar ham hisoblanadi. |
 | `NAVOIY_VERIFIER_DIR=ai_models/uzbek-ctc` | Tekshiruvchi model joylashuvi. |
 | `NAVOIY_LEXICON=pronunciation_uz.json` | Talaffuz lug‘ati. |
 
 `tts/manifest.json` dagi `verification.spans` har bir variant va tanlangan
-`selectedSeed` ni saqlaydi. `speech.errorRate` o‘zbekcha harf birikmalarini
-hisobga olgan matn farqi. `weakLetters` va `omittedUnits` tinglab tekshirish uchun
+`selectedIndex` ni saqlaydi. Bir xil `selectedSeed` turli ko‘rsatmalar bilan
+ishlatilishi mumkin. `speech.errorRate` o‘zbekcha harf birikmalarini
+hisobga olgan matn farqi. `letterIssues` so‘z, tovushning o‘rni hamda kutilgan
+va tanilgan tovushni ko‘rsatadi. `weakLetters` va `omittedUnits` tinglab tekshirish uchun
 taxminlar. `sync/manifest.json` dagi `speechCheck` sezilarli o‘zgarishdan keyingi
 tekshiruv, `qc/report.json` esa yakuniy xulosani beradi.
 

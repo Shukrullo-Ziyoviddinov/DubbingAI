@@ -121,12 +121,21 @@ def extract_frames(path,context):
             raise ValueError('Video cannot be decoded')
         selected,available=candidates(scenes,transcript['segments'],settings.max_analysis_frames)
         saved=[]
+        next_frame = 0
         for index,item in enumerate(selected):
             context.check_stop()
             context.report(70+int(29*index/max(1,len(selected))))
             frame_number=min(count-1,round(item['time']*fps))
-            capture.set(cv2.CAP_PROP_POS_FRAMES,frame_number)
+            # A seek decodes from a keyframe. For nearby timestamps continue
+            # decoding in order, without copying skipped frames to Python.
+            if 0 <= frame_number - next_frame <= fps * 2:
+                for _ in range(frame_number - next_frame):
+                    if not capture.grab():
+                        raise ValueError('Candidate frame missing')
+            else:
+                capture.set(cv2.CAP_PROP_POS_FRAMES,frame_number)
             ok,frame=capture.read()
+            next_frame = frame_number + 1
             if not ok:
                 raise ValueError('Candidate frame missing')
             signature=difference_hash(frame)
