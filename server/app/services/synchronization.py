@@ -548,7 +548,8 @@ def _alignment_steps(path, context, stream=None):
         regenerated = False
         used_text = seg['text']
 
-        if (not seg.get('manualEdited') and not seg.get('timingEdited') and not seg.get('takeRevision')
+        if (context.doc.get('ttsProvider') != 'elevenlabs'
+                and not seg.get('manualEdited') and not seg.get('timingEdited') and not seg.get('takeRevision')
                 and len(used_text.split()) >= 5 and tts_duration > slot_duration * 1.25
                 and tts_duration - slot_duration >= 0.70):
             neighbors = [{'original': other.get('originalText', ''), 'uz': other['text']}

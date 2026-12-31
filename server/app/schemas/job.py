@@ -9,7 +9,8 @@ class JobInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     sourceLanguage: str = Field("auto", pattern="^(auto|[a-z]{2})$")
     targetLanguage: str = Field("uz", pattern="^[a-z]{2}$")
-    ttsProvider: Literal["gemini", "navoiy"] = "gemini"
+    ttsProvider: Literal["gemini", "navoiy", "elevenlabs"] = "gemini"
+    elevenlabsVoices: dict[Literal["male", "female"], list[str]] = Field(default_factory=dict)
     navoiyVoices: dict[str, str | list[str]] = Field(default_factory=dict)
 
 

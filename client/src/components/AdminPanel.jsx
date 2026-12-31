@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { API_BASE, api } from '../services/api'
+import ElevenVoices from './ElevenVoices'
 
 export default function AdminPanel({tab = 'requests', authed = false, password = '', onAuth}) {
   const [inputPwd, setInputPwd] = useState(password)
@@ -133,6 +134,7 @@ export default function AdminPanel({tab = 'requests', authed = false, password =
     </section>
   }
 
+  if (tab === 'elevenlabs') return <ElevenVoices password={password}/>
   const labels = {pending: 'Kutilmoqda', approved: 'Tasdiqlangan', revoked: 'Bloklangan'}
   const ageLabel = {child: 'Bola', young: 'Yosh', adult: 'Katta', senior: 'Keksa'}
   const genderLabel = {male: 'Erkak', female: 'Ayol', unknown: 'Umumiy'}

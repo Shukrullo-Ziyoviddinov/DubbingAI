@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react'
 
-export default function MultiVoiceDropdown({label, value = [], options = [], onChange, disabled = false}) {
+export default function MultiVoiceDropdown({label, value = [], options = [], onChange, disabled = false, single = false}) {
   const id = useId()
   const root = useRef(null)
   const audioRef = useRef(null)
@@ -32,11 +32,17 @@ export default function MultiVoiceDropdown({label, value = [], options = [], onC
   }, [])
 
   const selectedLabels = options.filter(o => value.includes(o.value)).map(o => o.label)
-  const summary = value.length === 0
+  const summary = single ? selectedLabels[0] || 'Ovoz tanlang' : value.length === 0
     ? 'Avtomatik (barcha faol ovozlardan)'
     : `${value.length} ta tanlandi: ${selectedLabels.join(', ')}`
 
   function toggle(optValue) {
+    if (single) {
+      stopPreview()
+      setOpen(false)
+      if (!value.includes(optValue)) onChange?.([optValue])
+      return
+    }
     if (value.includes(optValue)) {
       onChange?.(value.filter(v => v !== optValue))
     } else {
@@ -83,8 +89,8 @@ export default function MultiVoiceDropdown({label, value = [], options = [], onC
         </svg>
       </button>
       {expanded && (
-        <div className="dropdown-menu" role="listbox" id={id} aria-labelledby={id + '-label'} aria-multiselectable="true">
-          <div
+        <div className="dropdown-menu" role="listbox" id={id} aria-labelledby={id + '-label'} aria-multiselectable={!single}>
+          {!single && <div
             role="option"
             aria-selected={value.length === 0}
             className="dropdown-option"
@@ -93,7 +99,7 @@ export default function MultiVoiceDropdown({label, value = [], options = [], onC
           >
             <span>Avtomatik (barcha faol ovozlardan)</span>
             <span aria-hidden="true">{value.length === 0 ? '✓' : ''}</span>
-          </div>
+          </div>}
           {options.map(o => {
             const checked = value.includes(o.value)
             const isPlaying = playingId === o.value

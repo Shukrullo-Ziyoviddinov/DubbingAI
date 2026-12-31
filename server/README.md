@@ -178,6 +178,23 @@ worker jarayonini qayta ishga tushiring. Tezlikni solishtirganda
 qiymatlarini birga tekshiring. Eski ishning tayyor audio fayllarini qayta ishlatish
 yangi videoning ovozlash vaqtini ko‘rsatmaydi.
 
+## ElevenLabs bilan ovozlash
+
+Serverning `.env` faylida `ELEVENLABS_API_KEY` qiymatini kiriting. Kalitga
+ovozlar ro‘yxatini o‘qish va Text to Speech ruxsatlari kerak. Serverni qayta
+ishga tushiring va ovoz generatsiyasidan **ElevenLabs · Eleven v4 Turbo**
+variantini tanlang. Hisobdagi jins belgisi yo‘q ovozlarni qo‘lda tanlash mumkin.
+Ovozlar ro‘yxati `/v2/voices` orqali olinadi. Har bir dialog uchun alohida
+Text to Dialogue WebSocket ulanadi. Faqat `eleven_v4_turbo`, o‘zbek tili
+va 24 kHz mono PCM ishlatiladi. `ELEVENLABS_PARALLEL_REQUESTS` 1 dan 4 gacha,
+dastlabki qiymati 2. Obunangizdagi bir vaqtdagi so‘rovlar limitiga moslang.
+
+Har bir yangi ijro ElevenLabs kreditini sarflaydi. Matn va ovoz mos kelsa
+saqlangan ijro qayta ishlatiladi. Sinxronlash va sifat nazorati o‘zicha
+qo‘shimcha pullik ijro buyurmaydi. Muammoli satr uchun muharrirda yangi
+ijroni tanlash mumkin. Hisobdagi aniq sarfni ElevenLabs panelidan ko‘ring.
+Tarjima va boshqa umumiy tahlillar uchun Gemini sozlamalari kerak.
+
 ## Navoiy bilan ovozlash
 
 ### Tahrirdan keyin qayta dublyaj

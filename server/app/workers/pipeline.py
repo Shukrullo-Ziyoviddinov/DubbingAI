@@ -228,9 +228,10 @@ class Pipeline:
                 raise
             except Exception as exc:
                 from app.services.emotion_analysis import IncompleteEmotionAnalysis
+                from app.services.elevenlabs_tts import ElevenError
                 log.warning("Stage %s failed (%s)", self.stage.name, type(exc).__name__)
                 self.save(status="failed", currentStage=self.stage.name, retryAt=None,
-                          error=str(exc) if isinstance(exc, IncompleteEmotionAnalysis) else
+                          error=str(exc) if isinstance(exc, (IncompleteEmotionAnalysis, ElevenError)) else
                           "Bosqich yakunlanmadi. Faylni tekshiring va qayta urinib ko‘ring.")
         except Paused:
             if self._shutdown:

@@ -378,7 +378,8 @@ def check_quality(path: Path, context) -> dict:
             issues.append('possible_original_dialogue_leakage')
 
         repaired = False
-        if needs_audio_repair and t_seg and tts_item and t_seg.get('text', '').strip():
+        if (context.doc.get('ttsProvider') != 'elevenlabs' and needs_audio_repair
+                and t_seg and tts_item and t_seg.get('text', '').strip()):
             from app.services.tts import resolve_voice_attributes
 
             sp_id = tts_item.get('speakerId', 'UNKNOWN')

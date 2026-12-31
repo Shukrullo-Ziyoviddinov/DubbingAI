@@ -15,6 +15,14 @@ router = APIRouter(prefix="/api/jobs")
 @router.post("", status_code=201)
 def create(data: JobInput, request: Request, x_device_id: str = Header(default=""), jobs=Depends(collection)) -> Job:
     ensure_device_approved(jobs, x_device_id)
+    if data.ttsProvider == 'elevenlabs':
+        from app.api.voices import eleven_voices
+        available = eleven_voices()
+        if not available:
+            raise HTTPException(422, 'Admin panelida ElevenLabs ovozlarini faollashtiring.')
+        for gender, ids in data.elevenlabsVoices.items():
+            if any(vid not in available or available[vid]['gender'] not in (gender, 'unknown') for vid in ids):
+                raise HTTPException(422, 'ElevenLabs ovoz tanlovini tekshiring.')
     job = Job.create(data)
     store = request.app.state.store
     store.prepare(job.jobId)

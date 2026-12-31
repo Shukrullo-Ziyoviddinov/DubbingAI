@@ -57,6 +57,7 @@ def _mux_container(
     keep_original_audio: bool,
     selected_track: int | None,
     orig_lang: str,
+    preserve_tail: bool = False,
 ) -> bool:
     """Mux original video (stream copy) with Uzbek dubbed audio and optional original audio track."""
     tmp = destination.with_suffix(f'.tmp.{container}')
@@ -111,7 +112,10 @@ def _mux_container(
             )
         if container == 'mp4':
             cmd.extend(['-movflags', '+faststart'])
-        cmd.extend(['-shortest', str(tmp)])
+        # An aligned ElevenLabs line can finish after the final video frame.
+        if not preserve_tail:
+            cmd.append('-shortest')
+        cmd.append(str(tmp))
         return cmd
 
     try:
@@ -164,7 +168,8 @@ def _export_local(path: Path, context) -> dict:
     context.report(15)
 
     mp4_path = output_dir / 'dubbed.mp4'
-    _mux_container(path, dubbed_wav, mp4_path, 'mp4', keep_original, selected_track, orig_lang)
+    _mux_container(path, dubbed_wav, mp4_path, 'mp4', keep_original, selected_track, orig_lang,
+                   preserve_tail=context.doc.get('ttsProvider') == 'elevenlabs')
 
     context.check_stop()
     context.report(55)

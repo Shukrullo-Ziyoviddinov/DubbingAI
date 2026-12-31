@@ -35,7 +35,9 @@ class Settings(BaseSettings):
     transcript_whisper_path: Path = Path("ai_models/whisper/small.pt")
     gemini_analysis_model: str = ""
     gemini_tts_model: str = ""
-    tts_provider: Literal["gemini", "navoiy"] = "gemini"
+    tts_provider: Literal["gemini", "navoiy", "elevenlabs"] = "gemini"
+    elevenlabs_api_key: SecretStr = SecretStr("")
+    elevenlabs_parallel_requests: int = Field(2, ge=1, le=4)
     navoiy_model_dir: Path = Path("ai_models/navoiy-tts")
     navoiy_cuda_graph: bool = True
     navoiy_flow_graph: bool = True

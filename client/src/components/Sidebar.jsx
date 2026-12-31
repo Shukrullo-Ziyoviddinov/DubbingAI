@@ -5,6 +5,7 @@ const items = [
 ]
 
 const adminItems = [
+  {id:'admin:elevenlabs', label:'ElevenLabs ovozlari', description:'Namunalar va tanlov', icon:'M3 9v6 M7 5v14 M11 2v20 M15 6v12 M19 4v16 M23 9v6'},
   {id:'admin:requests', label:'Ruxsatlar', description:'Foydalanuvchilar ruxsati', icon:'M12 3l7 4v5c0 5-3.5 8.5-7 9.5-3.5-1-7-4.5-7-9.5V7l7-4z'},
   {id:'admin:voices', label:'Navoiy ovozlari', description:'Ovoz qo‘shish va boshqarish', icon:'M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z M19 10v2a7 7 0 0 1-14 0v-2 M12 19v3'}
 ]

@@ -39,6 +39,9 @@ class SpeechProvider(Protocol):
 
 
 def _adapter(provider: str) -> SpeechProvider:
+    if provider == 'elevenlabs':
+        from app.services import elevenlabs_tts
+        return elevenlabs_tts
     if provider == 'gemini':
         from app.services import gemini_tts
         return gemini_tts
@@ -63,6 +66,8 @@ def resolve_voice_attributes(
     """Return (gender, ageGroup, pitchShiftSemitones), honoring overridden voice metadata when set."""
     assigned = assigned or {}
     if is_override and voice:
+        if provider == 'elevenlabs':
+            return assigned.get('gender', 'unknown'), assigned.get('ageGroup', 'unknown'), 0.0
         if provider == 'navoiy':
             from app.services.navoiy_tts import all_navoiy_voices
 
@@ -273,6 +278,9 @@ def synthesize(path: Path, context) -> dict:
     assignments = context.doc.get('voiceAssignments') or {}
     provider = context.doc.get('ttsProvider') or settings.tts_provider
     default_model = 'navoiy-tts' if provider == 'navoiy' else settings.gemini_tts_model
+    if provider == 'elevenlabs':
+        from app.services.elevenlabs_tts import MODEL
+        default_model = MODEL
     from app.services.speech_verification import get_verifier, verifier_identity
 
     verifier = get_verifier(verifier_identity())
@@ -343,6 +351,8 @@ def synthesize(path: Path, context) -> dict:
 
     # Local synthesis owns a single GPU decoder and process-wide sampling state.
     workers = settings.gemini_parallel_requests if provider == 'gemini' else 1
+    if provider == 'elevenlabs':
+        workers = settings.elevenlabs_parallel_requests
     if any((a or {}).get('model') == 'navoiy-tts' for a in assignments.values()):
         workers = 1
     lines = ordered_requests(range(len(segments)), render_line, context.check_stop, workers=workers)
@@ -358,6 +368,7 @@ def synthesize(path: Path, context) -> dict:
                 if isinstance(result, Exception):
                     raise result
                 raw_wav, meta = result
+                pending_audio = meta.pop('pendingAudio', None) if provider == 'elevenlabs' else None
                 tmp_wav = wav_path.with_suffix('.tmp')
                 tmp_wav.write_bytes(raw_wav)
                 tmp_wav.replace(wav_path)
@@ -374,6 +385,13 @@ def synthesize(path: Path, context) -> dict:
                     **meta,
                 ))
                 _write_manifest(output_dir, dict(provider=provider, model=default_model, segments=results))
+                if pending_audio and re.fullmatch('[0-9a-f]{64}', pending_audio):
+                    pending_path = output_dir / 'eleven-pending' / (pending_audio + '.pcm')
+                    if pending_path.resolve() == pending_path:
+                        try:
+                            pending_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
             except Paused:
                 raise
             except AIError as exc:
@@ -424,6 +442,8 @@ def synthesize(path: Path, context) -> dict:
         generatedCount=generated_count,
         cachedCount=cached_hits,
         preparedEditCount=prepared_hits,
+        **({'elevenInputCharacters': sum(i.get('inputCharacters', 0) for i in results
+                                        if not i.get('cached'))} if provider == 'elevenlabs' else {}),
         failedCount=failed_count,
         totalDurationSeconds=total_duration,
     )

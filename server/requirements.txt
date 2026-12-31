@@ -1,5 +1,6 @@
 fastapi
 uvicorn
+websockets>=15,<17
 python-multipart
 imageio-ffmpeg
 soundfile

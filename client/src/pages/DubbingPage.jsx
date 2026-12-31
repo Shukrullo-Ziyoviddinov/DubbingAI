@@ -38,6 +38,8 @@ export default function DubbingPage() {
   const [source, setSource] = useState('auto')
   const [ttsProvider, setTtsProvider] = useState('gemini')
   const [navoiyVoices, setNavoiyVoices] = useState({male: [], female: []})
+  const [elevenVoices, setElevenVoices] = useState({male: [], female: []})
+  const [catalogError, setCatalogError] = useState('')
   const [selection, setSelection] = useState(null)
   const [voiceCatalog, setVoiceCatalog] = useState([])
   const [voiceBusy, setVoiceBusy] = useState(false)
@@ -50,11 +52,20 @@ export default function DubbingPage() {
   const activeProvider = job?.ttsProvider ?? ttsProvider
   useEffect(() => {
     let mounted = true
+    setVoiceCatalog([])
+    setCatalogError('')
     api('voices?provider=' + encodeURIComponent(activeProvider)).then(res => {
-      if (mounted && res?.voices) setVoiceCatalog(res.voices)
-    }).catch(() => {})
+      if (!mounted || !res?.voices) return
+      setVoiceCatalog(res.voices)
+      if (activeProvider === 'elevenlabs') {
+        if (!res.voices.length) setCatalogError('Admin panelida faol ElevenLabs ovozi yo‘q.')
+        setElevenVoices(prev => Object.fromEntries(['male','female'].map(g => [
+          g, prev[g].filter(id => res.voices.some(v => v.name === id && v.gender === g))
+        ])))
+      }
+    }).catch(err => { if (mounted) setCatalogError(err.message) })
     return () => { mounted = false }
-  }, [activeProvider])
+  }, [activeProvider, page])
 
   const dialogueReady = !!job?.translation && !job?.purgeAt && ['ready','failed','cancelled'].includes(job?.status)
   useEffect(() => {
@@ -137,11 +148,26 @@ export default function DubbingPage() {
             options={[
               {value:'gemini', label:'Gemini TTS (Bulutli)'},
               {value:'navoiy', label:'Navoiy TTS (Lokal, bepul)'},
+              {value:'elevenlabs', label:'ElevenLabs · Eleven v4 Turbo'},
             ]}
             value={job?.ttsProvider ?? ttsProvider}
             onChange={setTtsProvider}
             disabled={!!job || busy}
           />
+          {activeProvider === 'elevenlabs' && <>
+            {catalogError ? <p role="alert">{catalogError}</p> : !voiceCatalog.length ?
+              <p>ElevenLabs ovozlari yuklanmoqda…</p> :
+              !done && <div className="track">
+                <p>Har bir yangi ijro uchun ElevenLabs krediti sarflanadi.</p>
+                {['male','female'].map(gender => <MultiVoiceDropdown key={gender}
+                  label={gender === 'male' ? 'Erkak qahramonlar ovozlari' : 'Ayol qahramonlar ovozlari'}
+                  disabled={busy} value={elevenVoices[gender]}
+                  onChange={v => setElevenVoices(prev => ({...prev, [gender]: v}))}
+                  options={voiceCatalog.filter(v => v.gender === gender)
+                    .map(v => ({value:v.name,label:v.style,audioUrl:v.audioUrl}))}
+                />)}
+              </div>}
+          </>}
           {activeProvider === 'navoiy' && !done && voiceCatalog.length > 0 && (
             <div className="track">
               <MultiVoiceDropdown
@@ -171,8 +197,9 @@ export default function DubbingPage() {
             active ? <button disabled={busy || job.cancelRequested} onClick={()=>action('cancel')}>
               {job.cancelRequested ? 'To‘xtatilmoqda…' : 'Dublajni bekor qilish'}
             </button> :
-            !done ? <button disabled={!ready || !file || busy}
-              onClick={()=>send({sourceLanguage:source,targetLanguage:'uz',ttsProvider,navoiyVoices:ttsProvider==='navoiy'?navoiyVoices:{}}, file)}>
+            !done ? <button disabled={!ready || !file || busy || (ttsProvider === 'elevenlabs' && !voiceCatalog.length)}
+              onClick={()=>send({sourceLanguage:source,targetLanguage:'uz',ttsProvider,navoiyVoices:ttsProvider==='navoiy'?navoiyVoices:{},
+                ...(ttsProvider === 'elevenlabs' ? {elevenlabsVoices:elevenVoices} : {})}, file)}>
               {busy ? 'Kuting…' : 'Dublaj qilish'}
             </button> :
             canStart && <button disabled={busy || !ready} onClick={()=>action(track == null ? 'start' : 'start?track='+track)}>
@@ -193,7 +220,14 @@ export default function DubbingPage() {
                   <div key={seg.id} style={{border:'1px solid #e2e8f0', borderRadius:10, padding:8, display:'grid', gap:6, background:'#fff'}}>
                     <div style={{display:'flex', justifyContent:'space-between', alignItems:'center', gap:8, fontSize:12, color:'#475569'}}>
                       <span>{fmtTime(seg.start)} – {fmtTime(seg.end)}</span>
-                      <select
+                      {activeProvider === 'elevenlabs' ? <div style={{width:'65%', minWidth:0}}>
+                        <MultiVoiceDropdown single label="Dialog ovozi" value={[seg.voice]}
+                          disabled={busy || active || voiceBusy}
+                          onChange={([voice])=>updateDialogueLine(seg.id,{voice})}
+                          options={['male','female','neutral'].flatMap(g=>voiceCatalog.filter(v=>v.gender===g)
+                            .map(v=>({value:v.name, audioUrl:v.audioUrl,
+                              label:({male:'Erkak',female:'Ayol',neutral:'Neytral'})[g]+' · '+v.style})))}/>
+                      </div> : <select
                         disabled={busy || active || voiceBusy}
                         value={seg.voice}
                         onChange={e => updateDialogueLine(seg.id, {voice: e.target.value})}
@@ -202,7 +236,7 @@ export default function DubbingPage() {
                         {voiceCatalog.map(v => (
                           <option key={v.name} value={v.name}>{v.style}</option>
                         ))}
-                      </select>
+                      </select>}
                     </div>
                     <input
                       key={seg.text}

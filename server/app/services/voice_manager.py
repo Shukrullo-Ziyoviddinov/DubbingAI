@@ -189,6 +189,11 @@ def cast(speakers, existing, model, provider='gemini', defaults=None):
 def assign(path,context):
     speakers=context.results['detecting_speakers']['output']['speakers']
     provider=context.doc.get('ttsProvider') or settings.tts_provider
+    if provider == 'elevenlabs':
+        from app.services.elevenlabs_tts import cast as eleven_cast
+        mapping = eleven_cast(speakers, context.doc.get('voiceAssignments'), context.doc.get('elevenlabsVoices'))
+        context.save(voiceAssignments=mapping)
+        return dict(speakerCount=len(mapping), manualReviewRequired=True, provider=provider)
     model='navoiy-tts' if provider=='navoiy' else settings.gemini_tts_model
     mapping=cast(speakers,context.doc.get('voiceAssignments'),model,provider=provider,defaults=context.doc.get('navoiyVoices'))
     context.save(voiceAssignments=mapping)

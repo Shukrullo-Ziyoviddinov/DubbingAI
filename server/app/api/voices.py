@@ -37,8 +37,33 @@ class EnabledVoicesBody(BaseModel):
     voiceIds: list[str] = Field(default_factory=list)
 
 
+def eleven_voices(*, admin=False):
+    from app.services.elevenlabs_tts import catalog as get_catalog, ElevenError
+    try:
+        return get_catalog(admin=admin)
+    except ElevenError as exc:
+        raise HTTPException(503, str(exc)) from None
+
+
+@router.get('/admin/elevenlabs/voices', dependencies=[Depends(_require_admin)])
+def admin_eleven_voices():
+    return dict(voices=list(eleven_voices(admin=True).values()))
+
+
+@router.put('/admin/elevenlabs/voices/enabled', dependencies=[Depends(_require_admin)])
+def save_eleven_voices(body: EnabledVoicesBody):
+    from app.services.elevenlabs_tts import save_enabled
+    available = eleven_voices(admin=True)
+    if not set(body.voiceIds).issubset(available):
+        raise HTTPException(422, 'Ovozlar ro‘yxatini yangilang.')
+    save_enabled(body.voiceIds)
+    return dict(enabled=sorted(set(body.voiceIds)))
+
+
 @router.get('/voices')
 def catalog(provider: str = 'gemini'):
+    if provider == 'elevenlabs':
+        return dict(provider=provider, voices=list(eleven_voices().values()))
     if provider == 'navoiy':
         voices_map = all_navoiy_voices()
         return dict(
@@ -139,6 +164,9 @@ def change(speaker_id:str,body:VoiceChange,request:Request,doc=Depends(existing)
     if provider == 'navoiy':
         if body.voice not in navoiy_map:
             raise HTTPException(422,'Navoiy ovozi topilmadi')
+    elif provider == 'elevenlabs':
+        if body.voice not in eleven_voices():
+            raise HTTPException(422, 'ElevenLabs ovozi topilmadi')
     elif body.voice not in VOICE_STYLES:
         raise HTTPException(422,'Ovoz topilmadi')
     mapping=dict(doc.get('voiceAssignments',{}))
@@ -146,7 +174,7 @@ def change(speaker_id:str,body:VoiceChange,request:Request,doc=Depends(existing)
         raise HTTPException(404,'Gapiruvchi topilmadi')
     if doc['status'] not in ('ready','failed','cancelled','completed'):
         raise HTTPException(409,'Avval faol jarayonni to‘xtating')
-    if provider != 'navoiy' and any(key!=speaker_id and value['voice']==body.voice for key,value in mapping.items()):
+    if provider == 'gemini' and any(key!=speaker_id and value['voice']==body.voice for key,value in mapping.items()):
         raise HTTPException(409,'Bu ovoz boshqa personajga biriktirilgan')
     updated_entry = {
         **mapping[speaker_id],
@@ -182,6 +210,8 @@ def change(speaker_id:str,body:VoiceChange,request:Request,doc=Depends(existing)
 
 @router.post('/jobs/{job_id}/voices/{speaker_id}/sample')
 def create_sample(speaker_id:str,request:Request,doc=Depends(existing),jobs=Depends(collection)):
+    if doc.get('ttsProvider') == 'elevenlabs':
+        raise HTTPException(409, 'ElevenLabs ovozini dialog orqali tekshiring.')
     voice=doc.get('voiceAssignments',{}).get(speaker_id)
     if not voice:
         raise HTTPException(404,'Ovoz biriktirilmagan')
@@ -282,6 +312,10 @@ async def edit_dialogue_segment(segment_id: str, body: DialogueEdit, request: Re
         if provider == 'navoiy':
             if body.voice not in all_navoiy_voices():
                 raise HTTPException(422, 'Navoiy ovozi topilmadi')
+        elif provider == 'elevenlabs':
+            from starlette.concurrency import run_in_threadpool
+            if body.voice not in await run_in_threadpool(eleven_voices):
+                raise HTTPException(422, 'ElevenLabs ovozi topilmadi')
         elif body.voice not in VOICE_STYLES:
             raise HTTPException(422, 'Ovoz topilmadi')
 
