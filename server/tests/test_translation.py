@@ -28,27 +28,39 @@ def test_spoken_predicate_and_markup_stay_in_sync():
     assert edit_dialogue('Bu uyda bo‘yoq yo‘q.') == 'Bu uyda bo‘yoq yo‘q.'
 
 
-def test_two_pass_translation(tmp_path):
+@pytest.mark.parametrize('early', ['off', 'ready', 'changed'])
+def test_two_pass_translation(tmp_path, early):
+    from contextlib import ExitStack
     import json
     from types import SimpleNamespace
-    from app.services.translation import translate
+    from app.services.translation import translate, start_first_draft
     for folder in ('transcripts','frames'):
         (tmp_path/folder).mkdir()
     seg=dict(id='a',start=0,end=2,text='Hello Petra')
     (tmp_path/'transcripts/transcript.json').write_text(json.dumps({'language':'en','segments':[seg]}))
-    (tmp_path/'transcripts/emotions.json').write_text(json.dumps({'performances':[]}))
+    items = [dict(segmentId='a', emotion='happy')]
+    (tmp_path/'transcripts/emotions.json').write_text(json.dumps({'performances':items}))
     (tmp_path/'frames/manifest.json').write_text(json.dumps({'scenes':[{'start':0,'end':2}]}))
     calls=[]
     def generate(root,model,payload):
         calls.append(payload)
         data=({'lines':[dict(segmentId='a',text='Salom, Petra',adaptationNote='',needsReview=False)],
-               'glossary':[dict(source='Petra',target='Petra',kind='name')]} if len(calls)==1 else
+               'glossary':[dict(source='Petra',target='Petra',kind='name')]} if
+               'glossary' in payload['generationConfig']['responseJsonSchema']['properties'] else
               {'lines':[dict(segmentId='a',approved=True,correctedText='Salom, Petra!',issues=[])]})
         return {'candidates':[{'finishReason':'STOP','content':{'parts':[{'text':json.dumps(data)}]}}]}
     ctx=SimpleNamespace(doc={'targetLanguage':'uz'},generate=generate,check_stop=lambda:None,report=lambda n:None)
-    result=translate(tmp_path/'input/video.mp4',ctx)
+    with ExitStack() as ctx.resources:
+        ctx.stages=[SimpleNamespace(name='translating')]
+        start_first_draft(tmp_path, ctx, [])
+        assert not hasattr(ctx, 'draft_task')
+        if early != 'off':
+            start_first_draft(tmp_path, ctx, items if early == 'ready' else [dict(segmentId='a', emotion='fear')])
+            ctx.draft_task[2].result()
+        result=translate(tmp_path/'input/video.mp4',ctx)
+    assert result['firstDraftPrefetched'] == (early == 'ready')
     saved=json.loads((tmp_path/result['file']).read_text(encoding='utf-8'))
-    assert len(calls)==2 and saved['segments'][0]['text']=='Salom, Petra!'
+    assert len(calls)==(3 if early == 'changed' else 2) and saved['segments'][0]['text']=='Salom, Petra!'
     for call in calls:
         prompt = call['contents'][0]['parts'][0]['text']
         assert 'yoqtirmaydi' in prompt and 'suggestedSyllables' in prompt

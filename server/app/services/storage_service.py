@@ -2,6 +2,8 @@ import shutil
 from pathlib import Path
 from typing import Protocol
 from uuid import UUID
+from threading import Lock
+from weakref import WeakValueDictionary
 
 from app.core.config import ROOT, settings
 
@@ -9,6 +11,15 @@ FOLDERS = "input audio stems frames transcripts translated voices output".split(
 MULTIPART_THRESHOLD = 64 * 1024 * 1024
 MULTIPART_CHUNK = 64 * 1024 * 1024
 EXPORT_FILENAMES = ("dubbed.mp4", "dubbed.mkv", "dubbed.wav", "dubbed.mp3", "manifest.json")
+
+_transfers = WeakValueDictionary()
+_guard = Lock()
+
+
+def transfer_lock(job_id, field):
+    """Serialize upload, replacement and cleanup of the same job on Windows."""
+    with _guard:
+        return _transfers.setdefault((str(job_id), field), Lock())
 
 
 class Storage(Protocol):
@@ -168,6 +179,10 @@ class R2Storage(LocalStorage):
         )
 
     def remove(self, job_id: str) -> None:
+        with transfer_lock(job_id, 'r2Input'), transfer_lock(job_id, 'r2Output'):
+            self._remove(job_id)
+
+    def _remove(self, job_id: str) -> None:
         super().remove(job_id)
         prefix = f"jobs/{job_id}/"
         if hasattr(self.s3, "list_multipart_uploads"):

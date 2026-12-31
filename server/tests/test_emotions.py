@@ -21,6 +21,48 @@ def test_reject_missing_ids():
         validate_result(Analysis(performances=[bad]),[{'id':'a'}],0,2)
 
 
+@pytest.mark.parametrize('persistent', [False, True])
+def test_recover_only_missing_performances(tmp_path, persistent):
+    from app.services.emotion_analysis import IncompleteEmotionAnalysis
+    for folder in ('transcripts', 'frames', 'audio/original'):
+        (tmp_path/folder).mkdir(parents=True, exist_ok=True)
+    sf.write(tmp_path/'audio/original/a.wav', np.zeros(21*16000), 16000)
+    segments = [dict(id=str(i), start=2*i+.5, end=2*i+1.5, text='Salom') for i in range(10)]
+    (tmp_path/'transcripts/transcript.json').write_text(json.dumps(dict(segments=segments)))
+    (tmp_path/'frames/manifest.json').write_text('{"frames":[]}')
+    calls = []
+
+    def generate(root, model, payload, **options):
+        prompt = payload['contents'][0]['parts'][0]['text']
+        ids = [s['id'] for s in json.loads(prompt.split('Dialogue: ')[-1])]
+        calls.append(ids)
+        if len(calls) == 1:
+            ids = ids[:2]
+        elif len(calls) == 2:
+            ids = ids + ['3']  # conflicting duplicate, retry only this one
+        elif len(calls) == 3:
+            assert options['cache_variant'] == 'emotion-repair-retry'
+            if persistent:
+                ids = []
+        data = dict(performances=[dict(performance(), segmentId=sid,
+            events=[dict(kind='pause', start=.65, end=.85)]) for sid in reversed(ids)])
+        return {'candidates':[{'finishReason':'STOP','content':{'parts':[{'text':json.dumps(data)}]}}]}
+
+    ctx = SimpleNamespace(doc={'queuedAt':'retry'}, generate=generate, report=lambda n:None,
+        check_stop=lambda:None, results={'extracting_audio':{'output':{'parts':[{'file':'a.wav'}]}}})
+    final = tmp_path/'transcripts/emotions.json'
+    if persistent:
+        with pytest.raises(IncompleteEmotionAnalysis):
+            analyze(tmp_path/'input/video.mp4', ctx)
+        assert len(calls) == 3 and not final.exists()
+        return
+    analyze(tmp_path/'input/video.mp4', ctx)
+    assert calls[1:] == [list('2345'), ['3'], list('6789')]
+    rows = json.loads(final.read_text(encoding='utf-8'))['performances']
+    assert [p['segmentId'] for p in rows] == list('0123456789')
+    assert rows[3]['events'][0]['start'] == pytest.approx(6.65)
+
+
 def test_breath_belongs_to_its_own_turn():
     from app.services.emotion_analysis import Event, _event_in_turn
     seg = dict(start=48.0, end=53.6)
@@ -52,3 +94,41 @@ def test_multimodal_payload_and_output(tmp_path):
     saved=json.loads((tmp_path/result['file']).read_text(encoding='utf-8'))
     assert result['segmentCount']==1 and result['uncertainCount']==1
     assert saved['performances'][0]['delivery']==['whispering']
+
+
+def test_emotion_requests_refill_slots_and_keep_timeline(tmp_path, monkeypatch):
+    from threading import Event
+    from app.core.config import settings
+    from app.services import translation
+
+    monkeypatch.setattr(settings, 'gemini_parallel_requests', 2)
+    for folder in ('transcripts','frames','audio/original'):
+        (tmp_path/folder).mkdir(parents=True, exist_ok=True)
+    sf.write(tmp_path/'audio/original/a.wav', np.zeros(96*16000), 16000)
+    segments = [dict(id=str(i), text='Salom', start=31*i, end=31*i+1) for i in range(4)]
+    (tmp_path/'transcripts/transcript.json').write_text(json.dumps(dict(segments=segments)))
+    (tmp_path/'frames/manifest.json').write_text('{"frames":[]}')
+    third, spare = Event(), Event()
+
+    def generate(root, model, payload, **kwargs):
+        prompt = payload['contents'][0]['parts'][0]['text']
+        sid = json.loads(prompt.split('Dialogue: ')[-1])[0]['id']
+        if sid == '0':
+            assert third.wait(5)
+        if sid == '2':
+            third.set()
+        if sid == '3':
+            assert spare.wait(5)
+        data = {'performances':[dict(performance(), segmentId=sid)]}
+        return {'candidates':[{'finishReason':'STOP','content':{'parts':[{'text':json.dumps(data)}]}}]}
+
+    def early(root, context, items):
+        assert [p['segmentId'] for p in items] == ['0', '1', '2']
+        spare.set()
+
+    monkeypatch.setattr(translation, 'start_first_draft', early)
+    context = SimpleNamespace(results={'extracting_audio':{'output':{'parts':[{'file':'a.wav'}]}}},
+                              generate=generate, check_stop=lambda:None, report=lambda n:None)
+    result = analyze(tmp_path/'input/video.mp4', context)
+    saved = json.loads((tmp_path/result['file']).read_text(encoding='utf-8'))
+    assert [p['segmentId'] for p in saved['performances']] == ['0', '1', '2', '3']

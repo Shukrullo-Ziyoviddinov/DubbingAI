@@ -87,7 +87,8 @@ def _warm_speech(provider):
     from app.services.speech_verification import get_verifier, verifier_identity
     get_verifier(verifier_identity())
     if provider == 'navoiy':
-        from app.services.navoiy_runtime import load_navoiy_tts
+        from app.services.navoiy_runtime import load_navoiy_tts, prepare_speech_memory
+        prepare_speech_memory()
         load_navoiy_tts()
 
 
@@ -140,7 +141,7 @@ STAGES = (*PREPARATION, Stage("extracting_audio", extract, weight=400),
           Stage('exporting_video',export_video,weight=300))
 
 
-def process(jobs, store, doc, stop):
+def process(jobs, store, doc, stop, edited=None):
     def prepare():
         key = doc["inputFileKey"]
         if key not in {f"input/video.{ext}" for ext in ("mov", "mp4", "webm", "mkv")}:
@@ -155,25 +156,36 @@ def process(jobs, store, doc, stop):
             raise ValueError()
         return path, revision(path)
 
-    Pipeline(jobs, doc, stop, STAGES).run(prepare)
+    pipeline = Pipeline(jobs, doc, stop, STAGES)
+    pipeline.edited_speech = edited or {}
+    pipeline.run(prepare)
 
 
-async def consume(jobs, store, stop, wake):
+async def consume(jobs, store, stop, wake, r2_wake=None, edits=None):
     needs_recovery = True
     while not stop.is_set():
         wake.clear()
+        delay = 15
         try:
             if needs_recovery:
                 await asyncio.to_thread(recover, jobs)
                 needs_recovery = False
             doc = await asyncio.to_thread(claim, jobs)
             if doc:
-                await asyncio.to_thread(process, jobs, store, doc, stop)
+                prepared = edits.collect(doc['jobId']) if edits else {}
+                await asyncio.to_thread(process, jobs, store, doc, stop, prepared)
+                if r2_wake is not None:
+                    r2_wake.set()
                 continue
+            if edits:
+                delay = edits.delay()
+                if not delay:
+                    await edits.run_one(jobs, store, stop)
+                    continue
         except Exception as exc:
             needs_recovery = True
             log.warning("Worker %s", type(exc).__name__)
         try:
-            await asyncio.wait_for(wake.wait(), timeout=15)
+            await asyncio.wait_for(wake.wait(), timeout=delay)
         except TimeoutError:
             pass

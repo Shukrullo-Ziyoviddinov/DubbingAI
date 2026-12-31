@@ -22,6 +22,7 @@ from app.services.navoiy_tts import (
 from app.services.voice_manager import VOICE_STYLES,sample
 from app.services.gemini_client import AIError
 from app.services.take_selection import letter_issues, speech_summary
+from app.workers.edit_speech import schedule_edit
 
 router=APIRouter(prefix='/api')
 
@@ -132,7 +133,7 @@ def admin_delete_navoiy_voice(voice_id: str):
 
 
 @router.patch('/jobs/{job_id}/voices/{speaker_id}')
-def change(speaker_id:str,body:VoiceChange,doc=Depends(existing),jobs=Depends(collection)):
+def change(speaker_id:str,body:VoiceChange,request:Request,doc=Depends(existing),jobs=Depends(collection)):
     provider = doc.get('ttsProvider') or 'gemini'
     navoiy_map = all_navoiy_voices() if provider == 'navoiy' else {}
     if provider == 'navoiy':
@@ -175,6 +176,7 @@ def change(speaker_id:str,body:VoiceChange,doc=Depends(existing),jobs=Depends(co
     })
     if not updated.matched_count:
         raise HTTPException(409,'Vazifa holati o‘zgardi')
+    schedule_edit(request, doc, speaker=speaker_id)
     return dict(voiceAssignments=mapping,voiceRevision=revision+1)
 
 
@@ -265,7 +267,7 @@ def get_dialogue(request: Request, doc=Depends(existing)):
 
 
 @router.patch('/jobs/{job_id}/dialogue/{segment_id}')
-def edit_dialogue_segment(segment_id: str, body: DialogueEdit, request: Request, doc=Depends(existing)):
+async def edit_dialogue_segment(segment_id: str, body: DialogueEdit, request: Request, doc=Depends(existing)):
     if doc.get('purgeAt') is not None:
         raise HTTPException(410, 'Vaqtinchalik fayllar tozalangan')
     if doc['status'] not in ('ready', 'failed', 'cancelled', 'completed'):
@@ -303,6 +305,7 @@ def edit_dialogue_segment(segment_id: str, body: DialogueEdit, request: Request,
     tmp = dl_path.with_suffix('.tmp')
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
     tmp.replace(dl_path)
+    schedule_edit(request, doc, segment=segment_id)
 
     sp_ids = target_seg.get('speakerIds') or []
     sid = sp_ids[0] if sp_ids else 'UNKNOWN'

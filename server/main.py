@@ -19,8 +19,10 @@ from app.core.database import connect
 from app.core.exceptions import invalid, unavailable
 from app.core.logging import log
 from app.services.cleanup_service import recover_uploads, sweep
-from app.services.storage_service import storage
+from app.services.storage_service import R2Storage, storage
+from app.workers.r2_uploads import consume_uploads
 from app.workers.dubbing_worker import consume
+from app.workers.edit_speech import EditSpeech
 
 _RATE_BUCKETS: dict[str, deque[float]] = defaultdict(deque)
 
@@ -49,14 +51,21 @@ async def lifespan(app):
         await asyncio.to_thread(recover_uploads, app.state.jobs, app.state.store)
     stop = asyncio.Event()
     app.state.wake = asyncio.Event()
+    app.state.edit_speech = EditSpeech(app.state.wake)
+    app.state.r2_wake = asyncio.Event()
     tasks = [asyncio.create_task(cleanup(app, stop))]
     if app.state.jobs is not None:
-        tasks.append(asyncio.create_task(consume(app.state.jobs, app.state.store, stop, app.state.wake)))
+        tasks.append(asyncio.create_task(consume(app.state.jobs, app.state.store, stop, app.state.wake,
+                                                 app.state.r2_wake, app.state.edit_speech)))
+        if isinstance(app.state.store, R2Storage):
+            tasks.append(asyncio.create_task(consume_uploads(app.state.jobs, app.state.store, stop,
+                                                             app.state.r2_wake)))
     try:
         yield
     finally:
         stop.set()
         app.state.wake.set()
+        app.state.r2_wake.set()
         await asyncio.gather(*tasks)
         if app.state.client is not None:
             await asyncio.to_thread(app.state.client.close)

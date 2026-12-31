@@ -1,6 +1,9 @@
 """Audio synchronization: duration matching, pitch-preserving tempo, shortening, and timeline assembly."""
+import hashlib
 import json
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from time import perf_counter
 from pathlib import Path
 from typing import Protocol
 
@@ -10,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.config import settings
 from app.services.gemini_client import AIError, response_schema
+from app.services.retry_cache import fingerprint, read_records, reject, rejected_takes
 from app.schemas.translation import duration_advisory
 from app.services.tts import SAFE_ID, prepare_take, update_take
 from app.services.uzbek_dialogue import (
@@ -240,7 +244,19 @@ def _try_alternate_tempo(src, dest, tempo, item, check, duration, slot):
         alternative.unlink(missing_ok=True)
 
 
-def _condense_and_resynthesize(
+def _finish(steps):
+    try:
+        next(steps)
+    except StopIteration as done:
+        return done.value
+    raise RuntimeError('Unexpected wait during final alignment')
+
+
+def _condense_and_resynthesize(*args, **kwargs):
+    return _finish(_condensation_steps(*args, **kwargs))
+
+
+def _condensation_steps(
     root: Path,
     context,
     seg: dict,
@@ -249,7 +265,8 @@ def _condense_and_resynthesize(
     slot_duration: float,
     glossary: list[dict],
     neighbors: list[dict],
-) -> tuple[Path, float, str, bool]:
+    stream=None,
+):
     """Shorten overly long Uzbek translation via Gemini and re-synthesize only that segment."""
     tts_dir = root / 'tts'
     seg_id = seg['id']
@@ -283,7 +300,7 @@ def _condense_and_resynthesize(
             ensure_ascii=False,
         )
     )
-    response = context.generate(
+    request = (
         root,
         model_trans,
         {
@@ -295,6 +312,17 @@ def _condense_and_resynthesize(
             },
         },
     )
+    if stream is not None and not stream.finishing:
+        # Only text generation runs in the background. Never run two Navoiy
+        # decoders or modify the TTS manifest on a worker thread.
+        task = stream.pool.submit(stream.request, context, request)
+        stream.started += 1
+        while not stream.finishing and not task.done():
+            yield
+        context.check_stop()
+        response = task.result()
+    else:
+        response = context.generate(*request)
     if not response or not isinstance(response, dict):
         raise ValueError('Empty condensation response')
     candidate = response.get('candidates', [{}])[0]
@@ -319,25 +347,67 @@ def _condense_and_resynthesize(
     key, render = prepare_take(root, context, updated_seg, perf, voice, model_tts, speaker_id, assigned)
     # A QC pass can run alignment again. Identical seeded Navoiy takes
     # rejected against the same duration need no second render.
-    rejected = getattr(context, 'rejected_timing_takes', None) if model_tts == 'navoiy-tts' else None
-    attempt = (key, old_duration)
+    rejected = rejected_takes(root, context) if model_tts == 'navoiy-tts' else None
+    attempt = fingerprint('timing-v1', seg_id, key, old_duration, tts_item.get('cacheKey'))
     if rejected is not None and attempt in rejected:
+        context.skipped_timing = getattr(context, 'skipped_timing', 0) + 1
         return wav_path, old_duration, current, False
     raw_wav, meta = render()
     if ((meta.get('verification') or {}).get('needsReview') or meta.get('audioWarnings')
             or float(meta['durationSeconds']) >= old_duration - 0.05):
         if rejected is not None:
-            rejected.add(attempt)
+            reject(root, context, attempt)
         return wav_path, old_duration, current, False
     tmp_wav = wav_path.with_suffix('.tmp')
     tmp_wav.write_bytes(raw_wav)
     tmp_wav.replace(wav_path)
     update_take(root, seg_id, voice, key, meta)
-    tts_item.update(meta, cacheKey=key)
+    tts_item.update(meta, cacheKey=key, cached=False, voice=voice)
     return wav_path, float(meta['durationSeconds']), updated_seg['text'], True
 
 
+class AlignmentStream:
+    """Advance a fresh local job on the pipeline thread between completed WAVs."""
+
+    def __init__(self, path, context, rows):
+        self.rows = rows
+        self.finishing = False
+        self.started = 0
+        self.request_seconds = 0.0
+        self.processing_seconds = 0.0
+        self.pool = context.resources.enter_context(ThreadPoolExecutor(max_workers=1))
+        self.steps = _alignment_steps(path, context, self)
+        context.resources.callback(self.steps.close)
+
+    def request(self, context, request):
+        started = perf_counter()
+        try:
+            return context.generate(*request)
+        finally:
+            self.request_seconds += perf_counter() - started
+
+    def advance(self):
+        started = perf_counter()
+        next(self.steps)
+        self.processing_seconds += perf_counter() - started
+
+    def finish(self):
+        self.finishing = True
+        result = _finish(self.steps)
+        result.update(earlyTimingRequests=self.started, earlyRequestSeconds=round(self.request_seconds, 3),
+                      syncDuringTtsSeconds=round(self.processing_seconds, 3))
+        return result
+
+
 def align_speech(path: Path, context) -> dict:
+    stream = getattr(context, 'alignment_stream', None)
+    if stream is not None:
+        del context.alignment_stream
+        return stream.finish()
+    return _finish(_alignment_steps(path, context))
+
+
+def _alignment_steps(path, context, stream=None):
     """Align per-segment TTS audio to original video dialogue timeline."""
     root = path.parent.parent
     translation_path = root / 'translated/dialogue_uz.json'
@@ -349,8 +419,11 @@ def align_speech(path: Path, context) -> dict:
     segments = sorted(translation.get('segments', []), key=lambda s: (float(s['start']), s['id']))
     glossary = translation.get('glossary', [])
 
-    tts_manifest = json.loads(tts_manifest_path.read_text(encoding='utf-8'))
-    tts_by_id = {item['segmentId']: item for item in tts_manifest.get('segments', [])}
+    if stream is None:
+        tts_manifest = json.loads(tts_manifest_path.read_text(encoding='utf-8'))
+        tts_by_id = {item['segmentId']: item for item in tts_manifest.get('segments', [])}
+    else:
+        tts_by_id = {}
 
     emotions_path = root / 'transcripts/emotions.json'
     emotions_by_id = {}
@@ -368,10 +441,32 @@ def align_speech(path: Path, context) -> dict:
 
     sync_dir = root / 'sync'
     seg_dir = sync_dir / 'segments'
-    seg_dir.mkdir(parents=True, exist_ok=True)
-    if sync_dir.resolve() != sync_dir or sync_dir.is_junction():
+    if seg_dir.resolve() != seg_dir or sync_dir.is_junction() or seg_dir.is_junction():
         raise ValueError('Invalid sync directory')
+    seg_dir.mkdir(parents=True, exist_ok=True)
 
+    cache = getattr(context, 'alignment_cache', None)
+    if cache is None:
+        cache = context.alignment_cache = {}
+        previous = read_records(sync_dir / 'manifest.json').get('segments')
+        for row in previous if isinstance(previous, list) else []:
+            try:
+                sid = row['segmentId']
+                if not SAFE_ID.fullmatch(sid):
+                    continue
+                saved = row['reuse']
+                duration = float(saved['duration'])
+                pause = float(row['addedPauseSeconds'])
+                if (not 0 < duration < 3600 or not 0 <= pause <= duration
+                        or saved['audit'] != fingerprint(duration, pause, row['speechCheck'])):
+                    continue
+                cache[seg_dir / f'{sid}.wav'] = (
+                    bytes.fromhex(saved['input']), bytes.fromhex(saved['output']),
+                    duration, pause, row['speechCheck'])
+            except (KeyError, TypeError, ValueError):
+                continue
+    skipped_before = getattr(context, 'skipped_timing', 0)
+    reused = 0
     aligned_items = []
     dialogue_files = _dialogue_files(root, context)
     prev_speaker = None
@@ -383,7 +478,15 @@ def align_speech(path: Path, context) -> dict:
 
     for index, seg in enumerate(segments):
         context.check_stop()
-        context.report(int(90 * index / max(1, len(segments))))
+        if stream is not None:
+            # The following speaker determines the required gap. Do not
+            # predict either the slot or the result of an earlier edit.
+            while not stream.finishing and len(stream.rows) <= index + 1:
+                yield
+            for row in stream.rows[index:index+2]:
+                tts_by_id[row['segmentId']] = row
+        if stream is None or stream.finishing:
+            context.report(int(90 * index / max(1, len(segments))))
         seg_id = seg['id']
         if not SAFE_ID.match(seg_id):
             raise ValueError(f'Unsafe segment ID: {seg_id}')
@@ -451,8 +554,8 @@ def align_speech(path: Path, context) -> dict:
             neighbors = [{'original': other.get('originalText', ''), 'uz': other['text']}
                          for other in segments[max(0, index-1):index+2] if other is not seg]
             try:
-                src_wav, tts_duration, used_text, regenerated = _condense_and_resynthesize(
-                    root, context, seg, emotions_by_id.get(seg_id), tts_item, slot_duration, glossary, neighbors
+                src_wav, tts_duration, used_text, regenerated = yield from _condensation_steps(
+                    root, context, seg, emotions_by_id.get(seg_id), tts_item, slot_duration, glossary, neighbors, stream
                 )
                 if regenerated:
                     seg.update(beforeTimingEdit=seg['text'], text=used_text, annotatedText=timing_annotation(seg, used_text),
@@ -484,20 +587,37 @@ def align_speech(path: Path, context) -> dict:
             tts_item.get('voice', ''), assigned_sp, provider=eff_prov, is_override=bool(seg.get('voiceOverride'))
         )
         out_wav = seg_dir / f'{seg_id}.wav'
-        time_stretch(src_wav, out_wav, tempo, pitch_semitones=pitch_semitones)
-        _trim_edge_silence(out_wav)
         perf = emotions_by_id.get(seg_id) or {}
-        added_pause = _restore_pauses(out_wav, seg, perf.get('events', []), slot_duration)
-        aligned_duration = float(sf.info(out_wav).duration)
-        speech_check = None
-        if (tts_item.get('verification') or {}).get('mode') == 'local' and (
-                tempo > 1.01 or abs(pitch_semitones) >= .1 or added_pause or aligned_duration < tts_duration - .06):
-            from app.services.speech_verification import check_sync_audio
-            speech_check = check_sync_audio(out_wav, tts_item)
-            if (speech_check and speech_check.get('letterIssues') and tempo > 1.01
-                    and abs(pitch_semitones) < .1 and not added_pause):
-                speech_check, aligned_duration = _try_alternate_tempo(
-                    src_wav, out_wav, tempo, tts_item, speech_check, aligned_duration, slot_duration)
+        # QC can rebuild the timeline after replacing one take. Recheck every
+        # timing decision but reuse an unchanged waveform and its speech audit.
+        signature = hashlib.sha256(src_wav.read_bytes())
+        signature.update(json.dumps([
+            'align-v1', TARGET_SAMPLE_RATE, tts_item.get('cacheKey'), used_text,
+            tempo, pitch_semitones, slot_duration, tts_duration, seg['start'], seg['end'],
+            perf.get('events', []), tts_item.get('spokenText'), tts_item.get('verification'),
+        ], sort_keys=True).encode())
+        signature = signature.digest()
+        cached = cache.get(out_wav)
+        if (cached and cached[0] == signature and out_wav.is_file() and out_wav.resolve() == out_wav
+                and hashlib.sha256(out_wav.read_bytes()).digest() == cached[1]):
+            _, _, aligned_duration, added_pause, speech_check = cached
+            reused += 1
+        else:
+            time_stretch(src_wav, out_wav, tempo, pitch_semitones=pitch_semitones)
+            _trim_edge_silence(out_wav)
+            added_pause = _restore_pauses(out_wav, seg, perf.get('events', []), slot_duration)
+            aligned_duration = float(sf.info(out_wav).duration)
+            speech_check = None
+            if (tts_item.get('verification') or {}).get('mode') == 'local' and (
+                    tempo > 1.01 or abs(pitch_semitones) >= .1 or added_pause or aligned_duration < tts_duration - .06):
+                from app.services.speech_verification import check_sync_audio
+                speech_check = check_sync_audio(out_wav, tts_item)
+                if (speech_check and speech_check.get('letterIssues') and tempo > 1.01
+                        and abs(pitch_semitones) < .1 and not added_pause):
+                    speech_check, aligned_duration = _try_alternate_tempo(
+                        src_wav, out_wav, tempo, tts_item, speech_check, aligned_duration, slot_duration)
+            cache[out_wav] = (signature, hashlib.sha256(out_wav.read_bytes()).digest(),
+                              aligned_duration, added_pause, speech_check)
 
         aligned_end = round(aligned_start + aligned_duration, 3)
         needs_review = (aligned_end > deadline + 0.08 or aligned_start > orig_start + 0.25
@@ -531,11 +651,17 @@ def align_speech(path: Path, context) -> dict:
                 preservedPauses=pause_count,
                 addedPauseSeconds=added_pause,
                 speechCheck=speech_check,
+                reuse=dict(input=signature.hex(), output=cache[out_wav][1].hex(),
+                           duration=aligned_duration,
+                           audit=fingerprint(float(aligned_duration), float(added_pause), speech_check)),
                 sourceKey=tts_item.get('cacheKey'),
                 needsReview=needs_review,
                 file=f'sync/segments/{seg_id}.wav',
             )
         )
+
+    if stream is not None and not stream.finishing:
+        yield
 
     # Assemble single 24 kHz mono synchronized speech track on timeline.
     total_samples = max(1, int(round(max_end * TARGET_SAMPLE_RATE)))
@@ -581,6 +707,8 @@ def align_speech(path: Path, context) -> dict:
         file='sync/manifest.json',
         audioFile='sync/dubbed_speech.wav',
         segmentCount=len(aligned_items),
+        reusedAudioCount=reused,
+        skippedRejectedTakes=getattr(context, 'skipped_timing', 0) - skipped_before,
         condensedCount=sum(1 for i in aligned_items if i['condensed']),
         stretchedCount=sum(1 for i in aligned_items if i['tempo'] > 1.01),
         overlapCount=sum(1 for i in aligned_items if i['overlapWithPrevious']),

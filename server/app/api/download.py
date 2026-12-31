@@ -40,7 +40,10 @@ def download_file(
         raise HTTPException(410, 'Vaqtinchalik fayllar yuklab olingandan so‘ng tozalangan')
     rel, media_type, filename = MEDIA_TYPES[format]
     store = request.app.state.store
-    if isinstance(store, R2Storage):
+    remote = doc.get('r2Output')
+    if isinstance(store, R2Storage) and doc.get('status') != 'ready':
+        raise HTTPException(409, 'Eksport hali tayyor emas')
+    if isinstance(store, R2Storage) and (remote is None or remote.get('state') == 'synced'):
         url = store.download_url(doc['jobId'], filename)
         if mode == 'url':
             return dict(url=url, expiresIn=600, filename=filename)
@@ -48,6 +51,9 @@ def download_file(
     path = store.path(doc['jobId']) / rel
     if path.resolve() != path or not path.is_file():
         raise HTTPException(404, 'Eksport fayli hali tayyor emas')
+    if mode == 'url' and isinstance(store, R2Storage):
+        return dict(url=f'{request.url.path}?format={format}', filename=filename,
+                    expiresIn=None, source='local')
     return FileResponse(path, media_type=media_type, filename=filename, headers={'Cache-Control': 'no-store'})
 
 
@@ -58,6 +64,8 @@ def confirm_download(request: Request, doc=Depends(existing), jobs=Depends(colle
     now = datetime.now(UTC)
     if doc.get('purgeAt') is not None:
         return dict(jobId=doc['jobId'], status=doc['status'], cleaned=True, purgeAt=doc['purgeAt'])
+    from app.workers.edit_speech import discard_edits
+    discard_edits(request, doc['jobId'])
     request.app.state.store.remove(doc['jobId'])
     updated = jobs.find_one_and_update(
         {**SCOPE, '_id': doc['_id'], 'status': {'$in': ['ready', 'completed']}},

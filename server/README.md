@@ -98,6 +98,63 @@ taxminiy. Masalan, ritorik savol o‘zbekchada undovga aylanishi mumkin.
 
 ## Dublyaj vaqtini qisqartirish
 
+### Cloudflare R2
+
+`STORAGE_PROVIDER=r2` bo‘lsa, server videoni diskda tekshirgach dublyajni
+boshlash mumkin. Asl video R2’ga fonda yuboriladi. Eksport tugagach MP4 va
+MP3 darhol mahalliy serverdan ochiladi. Server bu ikki faylni R2’ga parallel
+yuboradi va ikkalasi tayyor bo‘lgach `manifest.json` faylini joylaydi.
+
+Vazifa ma’lumotlarida `r2Input.state` va `r2Output.state` bulutga yuborish
+holatini ko‘rsatadi. `pending` navbat yoki yuklashni, `retry` qayta urinishni,
+`synced` esa bulutdagi nusxa tayyorligini bildiradi. Server qayta ishga tushsa,
+MongoDB’da saqlangan navbat davom etadi. Muvaffaqiyatli yuborilgan fayllar
+qayta jo‘natilmaydi. Uzilgan fayl boshidan yuklanadi. Bulutga yuborish
+tugaguncha mahalliy fayllarni saqlang. Tozalash tasdiqlansa, server shu
+vazifadagi faol yuklash tugashini kutib, ikkala joydagi fayllarni o‘chiradi.
+
+### Server va modellar
+
+Sahna chegaralari audio ajratish paytida fonda aniqlanadi. Dekoder barcha
+kadrlarni asl tartibda tekshirish uchun 12 tadan o‘qiydi. Audio oynalari
+60 soniyalik, chegaralarda ikki soniyalik kontekst saqlanadi.
+
+Kamida 4 GiB bo‘sh CUDA xotirasi bo‘lsa, Pyannote nutqni matnga o‘tkazish
+bilan bir vaqtda ishlay boshlaydi. Aks holda tahlil navbat bilan bajariladi.
+Gemini orqali personajlarni tekshirish matn va kadrlar tayyor bo‘lgach boshlanadi.
+Bosqich natijalaridagi `analysisPrefetched` fon natijasi ishlatilganini ko‘rsatadi.
+`localAnalysisSeconds` va `backgroundScanSeconds` boshqa bosqichlar bilan
+ustma-ust tushishi mumkin, ularni umumiy vaqtga qayta qo‘shmang.
+
+Gemini emotsiya tahlilida bo‘shagan o‘ringa navbatdagi so‘rovni yuboradi.
+Javoblar video tartibida saqlanadi. Oxirgi so‘rovlar bajarilayotganda bo‘sh
+o‘rin bo‘lsa va birinchi tarjima guruhi uchun barcha emotsiyalar tayyor
+bo‘lsa, dastlabki tarjima fonda boshlanadi. Tarjima bosqichi model va so‘rov
+matni aynan mos kelgandagina bu javobni ishlatadi (`firstDraftPrefetched`).
+Keyingi guruhlar oldingi tarjimaning tahriri tugashini kutadi.
+`draftWaitSeconds` va `reviewWaitSeconds` tarjima bosqichida dastlabki matn
+va tahrir javoblarini kutishga ketgan vaqtni alohida ko‘rsatadi.
+
+Yangi Navoiy dublyajida sinxronlash ketma-ket ikki dialogning ovozi
+tayyor bo‘lgach boshlanadi. Uzun gap uchun Gemini matnni qisqartirayotgan
+vaqtda Navoiy keyingi dialogni ovozlay oladi. Qayta ovozlash va talaffuz
+tekshiruvi asosiy ishchi oqimda qoladi. Tiklangan loyihalar hamda Gemini
+TTS avval barcha ovozlarni tayyorlaydi. Ikkala provayderda ham bir ish
+davomida qayta sinxronlashda o‘zgarmagan audio va tekshiruvlar qayta ishlatiladi.
+
+`earlyTimingRequests` oldindan boshlangan so‘rovlar sonini bildiradi.
+`earlyRequestSeconds` ularning umumiy davomiyligi. `syncDuringTtsSeconds`
+ovozlash bosqichida sinxronlashga sarflangan vaqt. Tezlikni solishtirganda
+ovozlash va sinxronlash bosqichlarining jami vaqtini oling. Ushbu ikki
+qo‘shimcha o‘lchovni jami vaqtga qo‘shmang.
+
+Har bir bosqichda oddiy foiz yangilanishlari MongoDB’ga ko‘pi bilan sekundiga
+bir marta fon rejimida yoziladi. Bosqich boshlanishi, tugashi, fayl bloklari
+va tiklash ma’lumotlari darhol saqlanadi. Gemini so‘rovlarining hisobi avval
+loyihaning SQLite bazasida saqlanadi va navbatdagi yangilanish bilan MongoDB’ga
+o‘tadi. `stageResults` ichida `progressReports` oddiy foiz xabarlari sonini,
+`progressWrites` esa shular uchun yuborilgan yozuvlar sonini ko‘rsatadi.
+
 `GEMINI_PARALLEL_REQUESTS=3` bir vaqtda javob kutiladigan mustaqil so‘rovlar
 sonini belgilaydi (1–4). 1 qiymati bilan ular ketma-ket bajariladi.
 `GEMINI_MIN_INTERVAL_SECONDS` so‘rovlarni boshlash orasidagi eng kam vaqt.
@@ -123,7 +180,36 @@ yangi videoning ovozlash vaqtini ko‘rsatmaydi.
 
 ## Navoiy bilan ovozlash
 
+### Tahrirdan keyin qayta dublyaj
+
+Navoiy dialog matni yoki ovozi saqlangach, bo‘sh turgan ishchi 0,7 soniyadan
+so‘ng shu dialogni fonda tayyorlaydi. Fonda Gemini so‘rovi yuborilmaydi.
+Yangi tahrir oldingi ijroni bekor qiladi. Tayyor ovozlar 30 daqiqagacha
+operativ xotirada turadi (ko‘pi bilan 128 ta yoki 48 MiB audio). Server
+qayta ishga tushsa, saqlangan tahrirlar asosida zarur ovozlar qayta yaratiladi.
+Fonda tayyorlangan ijro faqat yakuniy so‘rov kaliti bilan to‘liq mos kelsa
+ishlatiladi. Yangi ijro so‘rovi alohida kalit oladi.
+
+Sinxronlash har safar vaqt chizig‘ini qayta hisoblaydi. Kirish va chiqish
+audio fayllari, tempo, pauzalar va talaffuz nazorati mos kelganda oldingi
+sinxron ovoz saqlanadi. Avval rad etilgan bir xil mahalliy qisqartirish va
+tuzatish urinishlari `tts/rejected.json` orqali eslab qolinadi.
+Gemini sifat bahosi dialog yoki yonidagi replika o‘zgarganda yangilanadi.
+Mahalliy nazorat va yakuniy miks tekshiruvi barcha dialoglar uchun ishlaydi.
+Eski loyihada kerakli tekshiruv ma’lumotlari bo‘lmasa, ular birinchi qayta
+dublyajda yaratiladi.
+
+`stageResults.<bosqich>.output` ichida `preparedEditCount` fonda tayyorlangan
+va ishlatilgan ijrolarni, `reusedAudioCount` saqlangan sinxron fayllarni,
+`skippedRejectedTakes` va `skippedRejectedRepairs` takrorlanmagan urinishlarni,
+`reusedVerdictCount` esa oldingi sifat baholari sonini ko‘rsatadi.
+
+### Model va videoxotira
+
 Navoiy bir xil ovoz namunasining xususiyatlarini xotirada saqlaydi.
+O‘zbekcha model barcha kerakli vaznlar va buferlarni o‘z ichiga olsa,
+ishchi jarayon CosyVoice2 bazaviy `llm.pt` faylini qayta yuklamaydi.
+Qisman vaznlar yoki mos kelmaydigan format uchun odatiy yuklash yo‘li saqlanadi.
 NVIDIA kartasida CosyVoice2 dekoderi odatda CUDA Graph bilan ishlaydi.
 Mos kelmagan yoki uzun replikalar odatiy dekoderga qaytadi.
 Ovoz yaratishda bir replikadagi takroriy hisoblar bir xil CUDA Graph orqali
@@ -135,9 +221,24 @@ deb yozib, worker jarayonini qayta ishga tushiring. Ijrolar soni va talaffuz
 tekshiruvi o‘zgarmaydi. Har bir tugagan bosqichning davomiyligi soniyalarda
 `stageResults.<bosqich>.elapsedSeconds` maydoniga yoziladi.
 Shu yerda `navoiy` maydoni ovozlangan satrlar, barcha urinishlar va ularga
-ketgan vaqtni ko‘rsatadi. Birinchi satrdan keyin videoxotira yetarli bo‘lsa,
-talaffuz tekshiruvi ham CUDA orqali FP32 aniqlikda bajariladi. Uni faqat
-protsessorda bajarish uchun `NAVOIY_CUDA_VERIFIER=false` deb belgilang.
+ketgan vaqtni ko‘rsatadi. `inferenceSeconds` ovoz yaratish, `assessmentSeconds`
+esa ijrolarni baholashga ketgan vaqtni bildiradi. Ikkalasi ham `seconds`
+ichiga kiradi. 8 GiB gacha bo‘lgan kartalarda yoki 4 GiB dan kam joy qolganda
+ishchi jarayon ovozlashdan oldin audio ajratish va personajlarni aniqlash
+modellari keshini bo‘shatadi. Birinchi ijrodan so‘ng tekshiruv modeli va
+qo‘shimcha 1 GiB uchun joy bo‘lsa, talaffuz CUDA orqali FP32 aniqlikda tekshiriladi.
+Joy yetishmasa, keyingi tekshiruv kamida 10 soniyadan so‘ng yana GPUga
+o‘tishga urinadi. Bo‘sh joy 512 MiB dan kamayganda yoki CUDA xotira xatosida
+tekshiruv CPUga o‘tadi va 30 soniyadan keyin joy yana tekshiriladi.
+Faqat protsessorda tekshirish uchun `NAVOIY_CUDA_VERIFIER=false` deb belgilang.
+
+`tts/manifest.json` ichidagi har bir yangi dialogning `renderStats` maydonida
+`gpuChecks`, `cpuChecks`, `gpuCheckSeconds`, `cpuCheckSeconds` va CPUga o‘tish
+sababi (`lastCpuReason`) yoziladi. Tekshiruv vaqti `assessmentSeconds` ichiga kiradi.
+`minFreeMiB` kuzatilgan eng kam bo‘sh joy, `torchPeakMiB` esa shu dublyajda
+ovozlash boshlanganidan beri PyTorch ajratgan eng katta faol xotira miqdori.
+`verifierMiB` tekshiruv modelining vazni va buferlari hajmini bildiradi.
+Bosqich statistikasi `stageResults.<bosqich>.navoiy` da jamlanadi.
 
 Ovoz generatsiyasi menyusida **Navoiy TTS (Lokal, bepul)** ni tanlang. Ovoz kompyuterda
 yaratiladi. Transkripsiya, tarjima, ijro tahlili va AI sifat tekshiruvi uchun loyiha

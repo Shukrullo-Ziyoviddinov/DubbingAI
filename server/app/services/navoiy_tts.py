@@ -222,16 +222,16 @@ def _trim_silence(samples: np.ndarray, sr: int, threshold: float = 0.012) -> np.
 
 
 def _best_speaker_span(sp: dict, turns: list[dict]) -> tuple[float, float]:
+    from app.services.speaker_detection import _exclusive_turns
     sp_id = sp.get('id')
     candidates = [
         (float(t['start']), float(t['end']))
-        for t in turns
+        for t in _exclusive_turns(turns)
         if t.get('speakerId') == sp_id and not t.get('uncertain') and float(t.get('end', 0)) > float(t.get('start', 0))
     ]
     if candidates:
         best_start, best_end = max(candidates, key=lambda span: span[1] - span[0])
-        if best_end - best_start >= 1.8:
-            return best_start, min(best_end, best_start + 5.0)
+        return best_start, min(best_end, best_start + 5.0)
     ref = sp.get('reference') or {}
     start = float(ref.get('start', 0.0) or 0.0)
     end = float(ref.get('end', start + 3.0) or (start + 3.0))
@@ -674,6 +674,12 @@ def _load_prompt_16k(ref_wav: Path):
     return _load_prompt_16k_lru(str(resolved), st.st_mtime_ns, st.st_size)
 
 
+@lru_cache(maxsize=16)
+def _reference_embedding(prompt):
+    """The same immutable reference tensor is shared by all takes of a voice."""
+    return _extract_speaker_embedding(prompt[0].numpy())
+
+
 def _synthesize_single_span(
     model,
     cleaned: str,
@@ -742,6 +748,8 @@ def synthesize_navoiy_segment(
     age_group: str = 'unknown',
     seed: int = 1986,
     check_stop=None,
+    stats=None,
+    job_context=None,
 ) -> tuple[bytes, dict]:
     """Synthesize one Uzbek dubbing segment locally using Navoiy TTS (zero Gemini tokens)."""
     import torch
@@ -764,9 +772,21 @@ def synthesize_navoiy_segment(
         # part that failed, preserving clear sentences and their acting cues.
         spans = [(piece, emo) for sub, emo in spans
                  for piece in (_recovery_sentences(sub) if len(sub) >= 90 else [sub])]
+    memory = None
+    if verifier is not None and hasattr(job_context, 'resources'):
+        from app.services.navoiy_memory import SpeechMemory
+        from app.services.navoiy_runtime import prepare_speech_memory
+        memory = getattr(job_context, 'navoiy_memory', None)
+        if memory is None:
+            # A resumed job can skip translation and its model warmup.
+            prepare_speech_memory()
+            memory = job_context.navoiy_memory = SpeechMemory(verifier, job_context.resources)
+        verifier = memory
+        if stats is None:
+            stats = {}
     model = load_navoiy_tts()
     prompt_16k = _load_prompt_16k(ref_wav)
-    reference = _extract_speaker_embedding(prompt_16k[0].numpy()) if verifier else None
+    reference = _reference_embedding(prompt_16k) if verifier else None
     model_sr = int(getattr(model, 'sample_rate', NAVOIY_SAMPLE_RATE) or NAVOIY_SAMPLE_RATE)
     speed = {'slow': 0.96, 'fast': 1.03}.get(_pace(perf or {}), 1.0)
     warnings = []
@@ -794,6 +814,8 @@ def synthesize_navoiy_segment(
         for attempt in range(limit):
             if check_stop:
                 check_stop()
+            if memory is not None:
+                memory.before_render(stats)
             base_seed = seed + len(span_audios) * 101
             trial_seed = base_seed + attempt
             trial_instruction = instruction
@@ -828,7 +850,21 @@ def synthesize_navoiy_segment(
                     phrases = _recovery_sentences(cleaned)
             parts = []
             for phrase in phrases:
-                raw = _synthesize_single_span(model, phrase, trial_instruction, prompt_16k, trial_speed)
+                started = time.perf_counter()
+                try:
+                    raw = _synthesize_single_span(model, phrase, trial_instruction, prompt_16k, trial_speed)
+                except torch.cuda.OutOfMemoryError:
+                    if memory is None or not memory.offload(stats, 'synthesisOoms'):
+                        raise
+                    raw = None
+                if raw is None:
+                    # Retry once outside the exception scope, after tensors in
+                    # the traceback have been released. Keep the same take.
+                    random.seed(trial_seed)
+                    torch.manual_seed(trial_seed)
+                    raw = _synthesize_single_span(model, phrase, trial_instruction, prompt_16k, trial_speed)
+                if stats is not None:
+                    stats['inferenceSeconds'] = round(stats.get('inferenceSeconds', 0) + time.perf_counter() - started, 4)
                 if len(phrases) > 1:
                     raw, problems = _check_take(raw, phrase, model_sr)
                     if problems:
@@ -843,8 +879,11 @@ def synthesize_navoiy_segment(
                 candidates.append(dict(seed=trial_seed, audioWarnings=issues))
                 continue
             if verifier:
+                started = time.perf_counter()
                 samples = _resample_audio(take, model_sr, REF_SAMPLE_RATE)
                 evaluation = assess_take(samples, verifier, cleaned, reference, target, source, issues)
+                if stats is not None:
+                    stats['assessmentSeconds'] = round(stats.get('assessmentSeconds', 0) + time.perf_counter() - started, 4)
             else:
                 evaluation = dict(score=-len(issues), audioWarnings=issues, needsReview=False)
             evaluation.update(seed=trial_seed, speed=trial_speed, phraseCount=len(phrases))
@@ -915,6 +954,8 @@ def synthesize_navoiy_segment(
         'verification': dict(mode=identity[0], spans=checks,
                              needsReview=any(c['needsReview'] for c in checks)),
     }
+    if memory is not None and memory.enabled:
+        memory.sample(stats)
     return raw_wav, meta
 
 
@@ -940,21 +981,21 @@ def prepare(request):
 
     def run():
         started = time.perf_counter()
+        stats = getattr(context, 'render_stats', None)
+        line = {}
         wav, meta = synthesize_navoiy_segment(
             text=text, ref_wav=ref, perf=perf, gender=gender,
             age_group=age, seed=seed + (17 if request.repair else 0),
+            **({'stats': line} if stats is not None else {}),
+            **({'job_context': context} if hasattr(context, 'resources') else {}),
             **({'check_stop': context.check_stop} if hasattr(context, 'check_stop') else {}))
-        stats = getattr(context, 'render_stats', None)
         if stats is not None:
+            from app.services.navoiy_memory import add_render_stats
+            add_render_stats(stats, line)
+            meta['renderStats'] = line
             stats['renders'] = stats.get('renders', 0) + 1
             stats['takes'] = stats.get('takes', 0) + meta.get('spanCount', 1) + meta.get('retries', 0)
             stats['seconds'] = round(stats.get('seconds', 0) + (time.perf_counter() - started), 3)
-        if (settings.navoiy_cuda_verifier and hasattr(context, 'resources')
-                and not getattr(context, 'verifier_checked', False)):
-            context.verifier_checked = True
-            verifier = get_verifier(request.verification)
-            if verifier is not None:
-                verifier.accelerate_for_job(context.resources)
         return wav, meta
 
     return text, config, run

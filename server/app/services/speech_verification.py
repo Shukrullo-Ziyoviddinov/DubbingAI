@@ -103,15 +103,22 @@ class UzbekVerifier:
         if self.blank != model.config.pad_token_id:
             raise ValueError('Uzbek CTC vocabulary and model disagree about blank ID')
 
-    def accelerate_for_job(self, resources):
+    def accelerate_for_job(self, resources, *, release_if_needed=None):
         """Keep one FP32 verifier on the GPU only during the current job."""
         import torch
 
         if settings.audio_device == 'cpu' or not torch.cuda.is_available():
             return
         size = sum(p.numel() * p.element_size() for p in self.model.parameters())
-        if torch.cuda.mem_get_info()[0] < size + 1536 * 2**20:
-            return
+        required = size + 1536 * 2**20
+        if torch.cuda.mem_get_info()[0] < required:
+            if release_if_needed is None:
+                return
+            torch.cuda.empty_cache()
+            if torch.cuda.mem_get_info()[0] < required:
+                release_if_needed()
+            if torch.cuda.mem_get_info()[0] < required:
+                return
         try:
             self.model.to('cuda')
         except torch.cuda.OutOfMemoryError:

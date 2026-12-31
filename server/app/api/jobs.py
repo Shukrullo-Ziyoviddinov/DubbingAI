@@ -222,5 +222,7 @@ def delete(request: Request, doc=Depends(existing), jobs=Depends(collection)):
                               {"$set": {"status": "expired"}})
     if not claimed.matched_count:
         raise HTTPException(409, "Vazifa holati o‘zgardi")
+    from app.workers.edit_speech import discard_edits
+    discard_edits(request, doc["jobId"])
     request.app.state.store.remove(doc["jobId"])
     jobs.delete_one({**SCOPE, "_id": doc["_id"]})

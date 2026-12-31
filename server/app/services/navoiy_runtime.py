@@ -6,6 +6,32 @@ import sys
 from app.core.config import ROOT, settings
 
 
+def release_analysis_models():
+    """Single worker only, after speaker detection and before voice verification."""
+    import gc
+    import torch
+    from app.services.separator_runtime import load_separator
+    from app.services.speaker_detection import _load_pyannote_pipeline
+
+    if not (load_separator.cache_info().currsize or _load_pyannote_pipeline.cache_info().currsize):
+        return
+    load_separator.cache_clear()
+    _load_pyannote_pipeline.cache_clear()
+    gc.collect()
+    torch.cuda.empty_cache()
+
+
+def prepare_speech_memory():
+    """Called by the single worker only after the last speaker analysis."""
+    import torch
+
+    if settings.audio_device == 'cpu' or not torch.cuda.is_available():
+        return
+    free, total = torch.cuda.mem_get_info()
+    if total <= 8 * 2**30 or free < 4 * 2**30:
+        release_analysis_models()
+
+
 def device_info() -> dict:
     import torch
 
@@ -36,6 +62,43 @@ def _unwrap_state_dict(value):
         if isinstance(nested, dict):
             return _unwrap_state_dict(nested)
     return value
+
+
+def _load_joint_model(base, checkpoint, fp16):
+    """Build the local CosyVoice2 inference pipeline with one LLM weight load."""
+    import torch
+    from cosyvoice.cli import cosyvoice as cv
+
+    with (base / 'cosyvoice2.yaml').open(encoding='utf-8') as stream:
+        config = cv.load_hyperpyyaml(stream, overrides={'qwen_pretrain_path': str(base / 'CosyVoice-BlankEN')})
+    if cv.get_model_type(config) is not cv.CosyVoice2Model:
+        raise ValueError('Unsupported CosyVoice model')
+    voice = cv.CosyVoice2.__new__(cv.CosyVoice2)
+    voice.model_dir = str(base)
+    voice.fp16 = fp16
+    voice.sample_rate = config['sample_rate']
+    voice.frontend = cv.CosyVoiceFrontEnd(
+        config['get_tokenizer'], config['feat_extractor'], str(base / 'campplus.onnx'),
+        str(base / 'speech_tokenizer_v2.onnx'), str(base / 'spk2info.pt'), config['allowed_special'])
+    engine = voice.model = cv.CosyVoice2Model(config['llm'], config['flow'], config['hift'], fp16)
+
+    def weights(path):
+        return torch.load(str(path), weights_only=True, map_location='cpu', mmap=True)
+
+    # Only bypass the base checkpoint when the Uzbek model supplies every
+    # parameter and persistent buffer. Some releases only contain a delta.
+    state = _unwrap_state_dict(weights(checkpoint))
+    if not engine.llm.state_dict().keys() <= state.keys():
+        raise ValueError('Partial Navoiy checkpoint')
+    engine.llm.load_state_dict(state, strict=False)
+    del state
+    engine.llm.to(engine.device).eval()
+    engine.flow.load_state_dict(weights(base / 'flow.pt'), strict=True)
+    engine.flow.to(engine.device).eval()
+    engine.hift.load_state_dict({k.removeprefix('generator.'): v
+                                 for k, v in weights(base / 'hift.pt').items()}, strict=True)
+    engine.hift.to(engine.device).eval()
+    return voice
 
 
 @lru_cache(maxsize=1)
@@ -93,16 +156,22 @@ def load_navoiy_tts():
     cv_frontend.load_wav = _soundfile_load_wav
 
     use_fp16 = info['device'] == 'cuda'
-    model = CosyVoice2(str(base_model_dir), load_jit=False, load_trt=False, fp16=use_fp16)
-
     joint_ckpt = model_dir / 'emotion_600h_joint.pt'
     if not joint_ckpt.is_file():
         raise RuntimeError(f'Missing Uzbek Navoiy TTS checkpoint: {joint_ckpt}')
-    state = _unwrap_state_dict(torch.load(str(joint_ckpt), map_location='cpu', weights_only=True))
+    try:
+        model = _load_joint_model(base_model_dir, joint_ckpt, use_fp16)
+    except (AttributeError, TypeError, ValueError, RuntimeError, OSError) as exc:
+        import logging
+        logging.getLogger(__name__).warning('Using standard CosyVoice2 loader: %s', type(exc).__name__)
+        model = None
+    if model is None:
+        model = CosyVoice2(str(base_model_dir), load_jit=False, load_trt=False, fp16=use_fp16)
+        state = _unwrap_state_dict(torch.load(str(joint_ckpt), map_location='cpu', weights_only=True))
+        incompatible = model.model.llm.load_state_dict(state, strict=False)
+        if set(incompatible.missing_keys).intersection(dict(model.model.llm.named_parameters())):
+            raise RuntimeError('Incomplete Navoiy TTS weights for this CosyVoice2 model')
     llm = model.model.llm
-    incompatible = llm.load_state_dict(state, strict=False)
-    if set(incompatible.missing_keys).intersection(dict(llm.named_parameters())):
-        raise RuntimeError('Incomplete Navoiy TTS weights for this CosyVoice2 model')
     llm.eval()
     from app.services.navoiy_acceleration import cache_reference, enable_decode_graph, enable_flow_graph
     cache_reference(model.frontend)

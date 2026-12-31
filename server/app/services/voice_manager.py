@@ -132,8 +132,14 @@ def cast(speakers, existing, model, provider='gemini', defaults=None):
     defaults = defaults or {}
     for speaker in speakers:
         identity=speaker['id']
-        if identity in result:
-            continue
+        previous = result.get(identity)
+        if previous:
+            voice = previous['voice']
+            actual = ((navoiy_all.get(voice) or {}).get('gender') if provider == 'navoiy'
+                      else VOICE_PROFILES.get(voice, (None,))[0])
+            if (previous.get('source') != 'suggested' or speaker.get('gender') not in ('male', 'female')
+                    or actual == speaker['gender'] or voice == 'navoiy_clone'):
+                continue
         description=speaker.get('description','').lower()
         gender=speaker.get('gender','unknown')
         age_group=speaker.get('ageGroup','unknown')
@@ -145,7 +151,11 @@ def cast(speakers, existing, model, provider='gemini', defaults=None):
                     navoiy_all, used, gender, age_group, allowed_ids=valid_list or None
                 )
             elif isinstance(chosen, str) and chosen and chosen != 'auto' and chosen in navoiy_all:
-                default_voice = chosen
+                profile = navoiy_all[chosen]
+                if gender in ('male', 'female') and chosen != 'navoiy_clone' and profile.get('gender') != gender:
+                    default_voice = _pick_navoiy_voice(navoiy_all, used, gender, age_group)
+                else:
+                    default_voice = chosen
             else:
                 default_voice = _pick_navoiy_voice(navoiy_all, used, gender, age_group)
             used.add(default_voice)
@@ -161,6 +171,8 @@ def cast(speakers, existing, model, provider='gemini', defaults=None):
                 updatedAt=datetime.now(UTC).isoformat())
             continue
         available=[voice for voice in VOICE_STYLES if voice not in used]
+        if gender in ('male', 'female') and not any(VOICE_PROFILES[v][0] == gender for v in available):
+            available = [v for v in VOICE_STYLES if VOICE_PROFILES[v][0] == gender]
         if not available:
             raise ValueError('Distinct prebuilt voices exhausted; manual casting required')
         preferred,rationale=_pick_voice(available,gender,age_group,description)

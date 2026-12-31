@@ -121,18 +121,21 @@ async def upload(job_id: UUID, request: Request, jobs=Depends(collection)) -> Jo
         target = folder / ("video" + suffix)
         partial.replace(target)
         store = request.app.state.store
-        if hasattr(store, "upload_file"):
-            await asyncio.to_thread(store.upload_file, str(job_id), target, f"input/{target.name}")
         stamp = datetime.now(UTC)
         changes = dict(status="uploaded", currentStage="uploaded", video=video.model_dump(),
                        originalFileName=part.name, inputFileKey=f"input/{target.name}",
                        durationSeconds=duration, updatedAt=stamp, error=None,
                        expiresAt=stamp + timedelta(hours=settings.file_retention_hours))
+        if hasattr(store, "upload_file"):
+            from app.workers.r2_uploads import pending_upload
+            changes["r2Input"] = pending_upload()
         result = await asyncio.to_thread(jobs.update_one, state, {"$set": changes})
         if not result.matched_count:
             target.unlink(missing_ok=True)
             raise HTTPException(409, "Vazifa holati o‘zgardi")
         finished = True
+        if "r2Input" in changes and hasattr(request.app.state, "r2_wake"):
+            request.app.state.r2_wake.set()
         return read({**doc, **changes})
     except (ClientDisconnect, asyncio.CancelledError) as exc:
         status, message = "cancelled", "Yuklash bekor qilindi"

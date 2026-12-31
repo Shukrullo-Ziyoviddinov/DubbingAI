@@ -1,5 +1,6 @@
 """AI Quality Control: checks missing lines, translation, voice, pronunciation, emotion, sync, and leakage."""
 import base64
+import hashlib
 import json
 import math
 from collections import Counter
@@ -12,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.config import settings
 from app.services.gemini_client import response_schema
+from app.services.retry_cache import fingerprint, read_records, reject, rejected_takes
 from app.services.synchronization import MAX_NATURAL_TEMPO, time_stretch
 from app.services.take_selection import speech_summary, worse_replacement
 from app.services.tts import prepare_take, update_take
@@ -156,6 +158,42 @@ def _ai_qc_batch(root: Path, context, group: list[dict], emotions_by_id: dict, s
     return verdicts
 
 
+def _audit_keys(root, lines, emotions, sync):
+    """Include neighbouring turns so a changed cue also invalidates its transitions."""
+    keys = []
+    for line in lines:
+        sid = line['id']
+        item = sync.get(sid) or {}
+        audio = root / item.get('file', '')
+        if not audio.is_file() or audio.resolve() != audio or not audio.is_relative_to(root):
+            keys.append(None)
+            continue
+        keys.append(fingerprint(
+            'qc-v1', settings.gemini_qc_model, line, emotions.get(sid),
+            item.get('alignedStart'), item.get('alignedEnd'), item.get('sourceKey'),
+            hashlib.sha256(audio.read_bytes()).hexdigest()))
+    return {line['id']: fingerprint(keys[i-1] if i else None, keys[i],
+                                    keys[i+1] if i+1 < len(keys) else None)
+            for i, line in enumerate(lines) if keys[i]}
+
+
+def _reuse_verdicts(report, keys):
+    result = {}
+    rows = read_records(report).get('segments')
+    for row in rows if isinstance(rows, list) else []:
+        try:
+            sid = row['segmentId']
+            audit = row['aiAudit']
+            if keys[sid] != audit['key']:
+                continue
+            verdict = QcSegmentVerdict.model_validate(audit['verdict'], strict=True)
+            if verdict.segmentId == sid:
+                result[sid] = verdict
+        except (KeyError, TypeError, ValueError):
+            continue
+    return result
+
+
 def _repair_segment(root: Path, context, seg: dict, perf: dict | None, voice: str, model: str, issues: list[str], age_group: str = 'unknown', pitch_semitones: float = 0.0, gender: str = 'unknown') -> bool:
     """Re-synthesize and re-align a single problematic segment once."""
     sid = seg['id']
@@ -164,14 +202,25 @@ def _repair_segment(root: Path, context, seg: dict, perf: dict | None, voice: st
     sp_id = (seg.get('speakerIds') or ['UNKNOWN'])[0]
     assigned = {'gender': gender, 'ageGroup': age_group}
     key, render = prepare_take(root, context, seg, perf, voice, model, sp_id, assigned, repair=True)
+    attempt = None
+    if model == 'navoiy-tts' and tts_path.is_file():
+        attempt = fingerprint('repair-v1', sid, key, sorted(issues),
+                              hashlib.sha256(tts_path.read_bytes()).hexdigest())
+        if attempt in rejected_takes(root, context):
+            context.skipped_repairs = getattr(context, 'skipped_repairs', 0) + 1
+            return False
     raw_wav, meta = render()
     if meta.get('audioWarnings') or (meta.get('verification') or {}).get('needsReview'):
+        if attempt:
+            reject(root, context, attempt)
         return False
     manifest = root / 'tts/manifest.json'
     if manifest.is_file() and 'stale_voice_assignment' not in issues:
         takes = json.loads(manifest.read_text(encoding='utf-8'))['segments']
         old = next((item for item in takes if item['segmentId'] == sid), {})
         if worse_replacement(old, meta):
+            if attempt:
+                reject(root, context, attempt)
             return False
     tmp_tts = tts_path.with_suffix('.tmp')
     tmp_tts.write_bytes(raw_wav)
@@ -224,16 +273,20 @@ def check_quality(path: Path, context) -> dict:
         root, (context.results.get('separating_dialogue') or {}).get('output'), orig_segments
     )
 
-    ai_verdicts = {}
     trans_list = translation.get('segments', [])
+    audit_keys = _audit_keys(root, trans_list, emotions_by_id, sync_by_id)
+    ai_verdicts = _reuse_verdicts(root / 'qc/report.json', audit_keys)
+    reused = len(ai_verdicts)
+    pending = [s for s in trans_list if s['id'] not in ai_verdicts]
+    context.skipped_repairs = 0
     from app.services.gemini_client import ordered_requests
 
     def evaluate(batch):
         return _ai_qc_batch(root, context, batch, emotions_by_id, sync_by_id)
 
-    batches = (trans_list[i:i+6] for i in range(0, len(trans_list), 6))
+    batches = (pending[i:i+6] for i in range(0, len(pending), 6))
     for idx, verdicts in enumerate(ordered_requests(batches, evaluate, context.check_stop)):
-        context.report(int(60 * idx * 6 / len(trans_list)))
+        context.report(int(60 * idx * 6 / len(pending)))
         ai_verdicts.update(verdicts)
 
     qc_dir = root / 'qc'
@@ -366,10 +419,15 @@ def check_quality(path: Path, context) -> dict:
         recheck = [r for r in segment_reports if r['repaired']]
         revised = json.loads(translation_path.read_text(encoding='utf-8'))
         revised_by_id = {s['id']: s for s in revised['segments']}
+        final_keys = _audit_keys(root, revised['segments'], emotions_by_id, sync_by_id)
+        # Never persist a verdict against a different waveform after realignment.
+        audit_keys = {sid: key for sid, key in audit_keys.items() if final_keys.get(sid) == key}
         for index in range(0, len(recheck), 6):
             batch = recheck[index:index + 6]
             lines = [revised_by_id[r['segmentId']] for r in batch]
             checked = _ai_qc_batch(root, context, lines, emotions_by_id, sync_by_id)
+            ai_verdicts.update(checked)
+            audit_keys.update({sid: final_keys[sid] for sid in checked if sid in final_keys})
             for record in batch:
                 sid = record['segmentId']
                 result = checked.get(sid)
@@ -383,6 +441,10 @@ def check_quality(path: Path, context) -> dict:
         tts_by_id = {item['segmentId']: item for item in
                      json.loads(tts_manifest_path.read_text(encoding='utf-8'))['segments']}
     for record in segment_reports:
+        sid = record['segmentId']
+        verdict = ai_verdicts.get(sid)
+        if sid in audit_keys and isinstance(verdict, QcSegmentVerdict):
+            record['aiAudit'] = dict(key=audit_keys[sid], verdict=verdict.model_dump())
         summary = speech_summary(tts_by_id.get(record['segmentId'], {}))
         if not summary:
             continue
@@ -434,6 +496,8 @@ def check_quality(path: Path, context) -> dict:
 
     return dict(
         file='qc/report.json',
+        reusedVerdictCount=reused,
+        skippedRejectedRepairs=context.skipped_repairs,
         passed=passed,
         segmentCount=len(segment_reports),
         passedCount=passed_count,

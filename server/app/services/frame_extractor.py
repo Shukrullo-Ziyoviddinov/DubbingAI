@@ -2,6 +2,8 @@
 import json
 import math
 import shutil
+from concurrent.futures import ThreadPoolExecutor, wait
+from time import perf_counter
 from uuid import uuid4
 
 from app.core.config import settings
@@ -39,6 +41,19 @@ def candidates(scenes,segments,limit):
     return sorted(selected,key=lambda c:c['time']),len(chosen)
 
 
+def _read_small_frames(capture):
+    """One decoder reader, with at most two batches of small frames in RAM."""
+    import cv2
+    batch = []
+    for _ in range(12):
+        ok, frame = capture.read()
+        if not ok:
+            break
+        height, width = frame.shape[:2]
+        batch.append(cv2.resize(frame, (320, max(1, round(height * 320 / width)))))
+    return batch
+
+
 def detect_scenes(path, check_stop=None, report=None) -> dict:
     import cv2
     from scenedetect import ContentDetector, FrameTimecode
@@ -53,18 +68,17 @@ def detect_scenes(path, check_stop=None, report=None) -> dict:
         detector=ContentDetector(threshold=settings.scene_threshold,min_scene_len=max(1,int(fps*.5)))
         cuts=[0]
         count=0
-        while True:
-            if check_stop:
-                check_stop()
-            ok,frame=capture.read()
-            if not ok:
-                break
-            height,width=frame.shape[:2]
-            small=cv2.resize(frame,(320,max(1,round(height*320/width))))
-            cuts.extend(c.frame_num for c in detector.process_frame(FrameTimecode(count,fps),small))
-            count+=1
-            if report and count%max(1,int(fps))==0:
-                report(min(69,int(70*count/total)))
+        with ThreadPoolExecutor(max_workers=1) as reader:
+            pending = reader.submit(_read_small_frames, capture)
+            while batch := pending.result():
+                pending = reader.submit(_read_small_frames, capture)
+                for small in batch:
+                    if check_stop:
+                        check_stop()
+                    cuts.extend(c.frame_num for c in detector.process_frame(FrameTimecode(count,fps),small))
+                    count+=1
+                    if report and count%max(1,int(fps))==0:
+                        report(min(69,int(70*count/total)))
         cuts.extend(c.frame_num for c in detector.post_process(FrameTimecode(count,fps)))
         if count < total-2:
             raise ValueError('Video decoding stopped early')
@@ -75,18 +89,25 @@ def detect_scenes(path, check_stop=None, report=None) -> dict:
         capture.release()
 
 
-def precompute_scenes(path, root) -> None:
-    """Precompute scene cuts in parallel with audio separation to save ~2 minutes."""
+def precompute_scenes(path, root, stop=None):
+    """Scan concurrently. On failure the foreground frame stage retries."""
+    started = perf_counter()
+    def check():
+        if stop is not None and stop.is_set():
+            raise InterruptedError()
     try:
         directory = root / 'frames'
         directory.mkdir(exist_ok=True)
+        if directory.resolve() != directory or directory.is_junction():
+            return
         target = directory / 'scenes.json'
         if target.is_file():
             return
-        data = detect_scenes(path)
+        data = detect_scenes(path, check_stop=check)
         tmp = directory / f'scenes.{uuid4().hex}.tmp'
         tmp.write_text(json.dumps(data), encoding='utf-8')
         tmp.replace(target)
+        return round(perf_counter() - started, 3)
     except Exception:
         return
 
@@ -100,6 +121,11 @@ def extract_frames(path,context):
         raise ValueError('Invalid frame directory')
     transcript=json.loads((root/'transcripts/transcript.json').read_text(encoding='utf-8'))
     scenes_cache=directory/'scenes.json'
+    scan = getattr(context, 'scene_future', None)
+    while scan is not None and not wait([scan], timeout=.5).done:
+        context.check_stop()
+    scan_seconds = scan.result() if scan is not None else None
+    context.check_stop()
     if scenes_cache.is_file():
         cached=json.loads(scenes_cache.read_text(encoding='utf-8'))
         count=int(cached['count'])
@@ -173,7 +199,8 @@ def extract_frames(path,context):
         temporary.replace(directory/'manifest.json')
         committed=True
         return dict(file='frames/manifest.json',frameCount=len(saved),sceneCount=len(scenes),
-                    candidates=available,droppedByBudget=manifest['droppedByBudget'])
+                    candidates=available,droppedByBudget=manifest['droppedByBudget'],
+                    backgroundScanSeconds=scan_seconds)
     finally:
         capture.release()
         if not committed:

@@ -5,7 +5,7 @@ import sqlite3
 import threading
 import time
 from weakref import WeakValueDictionary
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from collections import deque
 from decimal import Decimal
 from pathlib import Path
@@ -20,8 +20,8 @@ _batch = threading.local()
 LAST_CALL = 0.0
 
 
-def ordered_requests(items, perform, check, *, workers=None):
-    """Bound both network calls and buffered audio. Consume in timeline order."""
+def ordered_requests(items, perform, check, *, workers=None, completion_order=False):
+    """Bound in-flight requests. Indexed consumers may restore order themselves."""
     workers = workers or settings.gemini_parallel_requests
     if workers == 1:
         for item in items:
@@ -30,6 +30,14 @@ def ordered_requests(items, perform, check, *, workers=None):
         return
     pending = deque()
     stopped = threading.Event()
+
+    def take():
+        if not completion_order:
+            return pending.popleft().result()
+        ready = wait(pending, return_when=FIRST_COMPLETED).done
+        future = next(f for f in pending if f in ready)
+        pending.remove(future)
+        return future.result()
 
     def run(item):
         _batch.stopped = stopped
@@ -45,10 +53,10 @@ def ordered_requests(items, perform, check, *, workers=None):
                 check()
                 pending.append(pool.submit(run, item))
                 if len(pending) == workers:
-                    yield pending.popleft().result()
+                    yield take()
             while pending:
                 check()
-                yield pending.popleft().result()
+                yield take()
         finally:
             stopped.set()
             for future in pending:

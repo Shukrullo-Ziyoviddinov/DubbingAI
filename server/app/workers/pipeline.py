@@ -2,7 +2,10 @@
 import gc
 import sys
 import time
+import httpx
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from threading import Lock
 from dataclasses import dataclass
 from datetime import datetime, UTC, timedelta
 from typing import Callable
@@ -13,6 +16,7 @@ from app.core.logging import log
 from app.services.cleanup_service import SCOPE
 
 MAX_ATTEMPTS = 3
+PROGRESS_INTERVAL = 1.0
 
 
 class TemporaryFailure(Exception):
@@ -45,32 +49,49 @@ class Pipeline:
         self.total = sum(stage.weight for stage in stages)
         self.results = {}
         self.completed = 0
-        self.rejected_timing_takes = set()
         self.stage = stages[0]
+        self._writer = None
+        self._pending = None
+        self._last_report = 0.0
+        self._usage_lock = Lock()
+        self._usage = {}
+        self._reports = self._writes = 0
+        self._shutdown = False
 
-    def save(self, **fields):
+    def _write(self, fields):
         updated = self.jobs.update_one({**self.active, "cancelRequested": False},
             {"$set": {**fields, "updatedAt": now()}})
         if not updated.matched_count:
-            self.jobs.update_one({**self.active, "cancelRequested": True}, {"$set": {
-                "status": "cancelled", "currentStage": "cancelled", "cancelRequested": False,
-                "retryAt": None, "updatedAt": now()}})
             raise Paused()
+
+    def save(self, **fields):
+        # Never allow an old percentage to overwrite a checkpoint or a terminal state.
+        if self._pending is not None:
+            self._pending.result()
+            self._pending = None
+        self._write({**self._usage, **fields})
         self.doc.update(fields)
 
     def check_stop(self):
+        pending = self._pending
+        if pending is not None and pending.done():
+            pending.result()
         if self.stop.is_set():
-            self.save(status="queued", currentStage="queued")
+            # Only the pipeline owner requeues, after all writers have stopped.
+            self._shutdown = True
             raise Paused()
 
     def generate(self, workspace, model, payload, **usage):
         from app.services.gemini_client import GeminiClient
-        client = GeminiClient(workspace)
+        client = GeminiClient(workspace, http=getattr(self, '_gemini_http', None))
         try:
             return client.generate(model, payload, check=self.check_stop, **usage)
         finally:
             try:
-                client.sync_job(self.jobs, self.doc['jobId'])
+                # SQLite is durable before generate returns. Fold the latest
+                # totals into the next progress write or checkpoint.
+                with self._usage_lock:
+                    self._usage = client.summary()
             finally:
                 client.close()
 
@@ -78,7 +99,23 @@ class Pipeline:
         if not 0 <= percent <= 100:
             raise ValueError("Invalid progress")
         overall = (100 * self.completed + self.stage.weight * percent) // self.total
-        self.save(stageProgress=percent, progress=min(99, overall), **checkpoint)
+        fields = dict(stageProgress=percent, progress=min(99, overall))
+        if checkpoint or self._writer is None:
+            self.save(**fields, **checkpoint)
+            self._last_report = time.monotonic()
+            return
+        self._reports += 1
+        self.doc.update(fields)
+        # At most one in-flight write, no queue of stale percentages.
+        if self._pending is not None:
+            if not self._pending.done():
+                return
+            self._pending.result()
+        tick = time.monotonic()
+        if tick - self._last_report >= PROGRESS_INTERVAL:
+            self._pending = self._writer.submit(self._write, {**self._usage, **fields})
+            self._last_report = tick
+            self._writes += 1
 
     def execute(self, path, revision):
         same = revision == self.doc.get("revision")
@@ -105,13 +142,17 @@ class Pipeline:
                 self.completed += stage.weight
                 continue
             # A changed or unfinished stage invalidates all downstream results.
+            invalidate = bool(previous)
             previous = {}
             attempt = self.doc.get("attempt", 0) if self.doc.get("attemptStage") == stage.name else 0
             started = time.perf_counter()
+            self._reports = self._writes = 0
             self.render_stats = {}
             while True:
-                self.report(0, currentStage=stage.name, stageResults=self.results,
+                self.report(0, currentStage=stage.name,
+                            **({"stageResults": self.results} if invalidate else {}),
                             attemptStage=stage.name, attempt=attempt + 1, retryAt=None)
+                invalidate = False
                 try:
                     output = stage.run(path, self)
                     if not isinstance(output, dict):
@@ -126,12 +167,19 @@ class Pipeline:
                     for _ in range(delay * 4):
                         self.check_stop()
                         time.sleep(.25)
-                        self.save(attempt=attempt)
+                    # The next attempt's mandatory start write checks for
+                    # cancellation before calling the stage again.
+                    self.check_stop()
             self.results[stage.name] = dict(version=stage.version, output=output, finishedAt=now(),
-                                            elapsedSeconds=round(time.perf_counter() - started, 3))
+                                            elapsedSeconds=round(time.perf_counter() - started, 3),
+                                            progressReports=self._reports, progressWrites=self._writes)
             if self.render_stats:
                 self.results[stage.name]['navoiy'] = self.render_stats
-            self.report(100, stageResults=self.results, attempt=0, attemptStage=None)
+            transfer = {}
+            if stage.name == 'exporting_video' and settings.storage_provider == 'r2':
+                from app.workers.r2_uploads import pending_upload
+                transfer['r2Output'] = pending_upload()
+            self.report(100, stageResults=self.results, attempt=0, attemptStage=None, **transfer)
             self.completed += stage.weight
             gc.collect()
             torch_mod = sys.modules.get("torch")
@@ -170,12 +218,27 @@ class Pipeline:
         try:
             try:
                 with ExitStack() as self.resources:
+                    # Share connections across requests, keeping SQLite handles thread-local.
+                    self._gemini_http = self.resources.enter_context(httpx.Client(
+                        timeout=120, follow_redirects=False, limits=httpx.Limits(keepalive_expiry=60)))
+                    self._writer = self.resources.enter_context(
+                        ThreadPoolExecutor(max_workers=1, thread_name_prefix='job-progress'))
                     self.execute(*prepare())
             except (Paused, PyMongoError):
                 raise
             except Exception as exc:
+                from app.services.emotion_analysis import IncompleteEmotionAnalysis
                 log.warning("Stage %s failed (%s)", self.stage.name, type(exc).__name__)
                 self.save(status="failed", currentStage=self.stage.name, retryAt=None,
-                          error="Bosqich yakunlanmadi. Faylni tekshiring va qayta urinib ko‘ring.")
+                          error=str(exc) if isinstance(exc, IncompleteEmotionAnalysis) else
+                          "Bosqich yakunlanmadi. Faylni tekshiring va qayta urinib ko‘ring.")
         except Paused:
+            if self._shutdown:
+                updated = self.jobs.update_one({**self.active, "cancelRequested": False},
+                    {"$set": {**self._usage, "status": "queued", "currentStage": "queued", "updatedAt": now()}})
+                if updated.matched_count:
+                    return
+            self.jobs.update_one({**self.active, "cancelRequested": True}, {"$set": {
+                **self._usage, "status": "cancelled", "currentStage": "cancelled",
+                "cancelRequested": False, "retryAt": None, "updatedAt": now()}})
             return

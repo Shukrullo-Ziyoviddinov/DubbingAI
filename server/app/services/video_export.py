@@ -129,7 +129,15 @@ def _mux_container(
 
 
 def export_video(path: Path, context) -> dict:
-    """Export dubbed MP4, MKV (stream-copied video), WAV, and MP3 with FFprobe verification."""
+    """Publish verified local files before the worker queues remote copies."""
+    if settings.storage_provider == 'r2':
+        from app.services.storage_service import transfer_lock
+        with transfer_lock(path.parent.parent.name, 'r2Output'):
+            return _export_local(path, context)
+    return _export_local(path, context)
+
+
+def _export_local(path: Path, context) -> dict:
     root = path.parent.parent
     dubbed_wav = root / 'mix/dubbed_audio.wav'
     if not dubbed_wav.is_file():
@@ -201,19 +209,6 @@ def export_video(path: Path, context) -> dict:
     tmp_manifest = output_dir / 'manifest.tmp'
     tmp_manifest.write_text(json.dumps(manifest_payload, ensure_ascii=False, indent=2), encoding='utf-8')
     tmp_manifest.replace(output_dir / 'manifest.json')
-
-    if settings.storage_provider == 'r2':
-        from app.services.storage_service import storage
-
-        r2 = storage()
-        job_id = context.doc.get('jobId') or root.name
-        r2_types = {
-            'dubbed.mp4': 'video/mp4',
-            'dubbed.mp3': 'audio/mpeg',
-            'manifest.json': 'application/json',
-        }
-        for name, ctype in r2_types.items():
-            r2.upload_file(job_id, output_dir / name, f'output/{name}', content_type=ctype)
 
     context.report(100)
 

@@ -176,7 +176,12 @@ def enable_flow_graph(decoder):
         try:
             if state.graph is None:
                 graph = torch.cuda.CUDAGraph()
-                stream = torch.cuda.Stream(device=x.device)
+                # A fresh stream per take leaves a separate cuBLAS workspace
+                # allocated for each capture. Reuse the worker's capture stream.
+                if getattr(state, 'device', None) != x.device:
+                    state.stream = torch.cuda.Stream(device=x.device)
+                    state.device = x.device
+                stream = state.stream
                 stream.wait_stream(torch.cuda.current_stream(x.device))
                 with torch.cuda.stream(stream):
                     graph.capture_begin(capture_error_mode='thread_local')

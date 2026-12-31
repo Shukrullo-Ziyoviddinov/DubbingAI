@@ -1,9 +1,10 @@
 """Observable performance analysis, not a claim about a person's internal state."""
 import base64
 import json
+from collections import Counter
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from app.core.config import settings
 from app.services.gemini_client import response_schema
 from app.services.speaker_detection import audio_part, read_clip
@@ -36,6 +37,36 @@ class Performance(BaseModel):
 class Analysis(BaseModel):
     model_config=ConfigDict(extra='forbid')
     performances: list[Performance] = Field(max_length=12)
+
+
+class IncompleteEmotionAnalysis(ValueError):
+    """Only a safe, locally composed message is exposed to the client."""
+
+
+def _valid_rows(candidate, expected):
+    """Salvage unique valid rows, never guess which duplicate is correct."""
+    if candidate.get('finishReason') != 'STOP':
+        return {}
+    text = ''.join(p.get('text', '') for p in candidate.get('content', {}).get('parts', [])
+                   if not p.get('thought'))
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(data, dict) or not isinstance(data.get('performances'), list):
+        return {}
+    rows = [row for row in data['performances'] if isinstance(row, dict)
+            and isinstance(row.get('segmentId'), str) and row['segmentId'] in expected]
+    counts = Counter(row['segmentId'] for row in rows)
+    accepted = {}
+    for row in rows:
+        sid = row['segmentId']
+        if counts[sid] == 1:
+            try:
+                accepted[sid] = Performance.model_validate(row)
+            except ValidationError:
+                continue
+    return accepted
 
 
 def batches(segments):
@@ -100,10 +131,10 @@ def analyze(path,context):
         files.append((original,offset,duration))
         offset+=duration
     groups=batches(transcript['segments'])
-    performances=[]
     from app.services.gemini_client import ordered_requests
+    from app.services.translation import start_first_draft
 
-    def analyze_group(group):
+    def analyze_group(group, depth=0):
         items = []
         start=max(0,group[0]['start']-.5)
         end=min(offset,max(s['end'] for s in group)+.5)
@@ -136,32 +167,70 @@ def analyze(path,context):
             parts.extend([{'text':'Frame reference times: '+json.dumps([r['time'] for r in frame['references']])},
                 {'inlineData':{'mimeType':'image/jpeg','data':base64.b64encode(image.read_bytes()).decode()}}])
             image_files.append(frame['file'])
+        # Keep the original request byte-for-byte compatible with saved jobs.
+        # Repairs use a smaller clip, its own timeline and a distinct cache key.
+        if depth:
+            required = [s['id'] for s in group]
+            parts[0]['text'] = (
+                f'Recovery pass {depth}. Return exactly {len(required)} performances, '
+                f'one per ID in this order: {json.dumps(required)}. '
+                'For ambiguous delivery use unclear and uncertain=true. '
+                + parts[0]['text'])
+        options = {}
+        if depth == 2:
+            # A manual retry can renew a failed single-line response. Successful
+            # groups and first-pass repairs remain reusable across restarts.
+            queued = getattr(context, 'doc', {}).get('queuedAt')
+            if queued:
+                options['cache_variant'] = 'emotion-repair-' + str(queued)
         response=context.generate(root,settings.gemini_analysis_model,{
             'contents':[{'role':'user','parts':parts}], 'generationConfig':{'temperature':0,
                 'responseMimeType':'application/json','responseJsonSchema':response_schema(Analysis)}},
-            audio_seconds=len(audio)/16000)
-        candidate=response.get('candidates',[{}])[0]
-        if candidate.get('finishReason')!='STOP':
-            raise ValueError('Incomplete emotion response')
-        text=''.join(p.get('text','') for p in candidate.get('content',{}).get('parts',[]) if not p.get('thought'))
-        data=Analysis.model_validate_json(text)
+            audio_seconds=len(audio)/16000, **options)
+        candidate=(response.get('candidates') or [{}])[0]
+        if candidate.get('finishReason') not in ('STOP', 'MAX_TOKENS'):
+            raise IncompleteEmotionAnalysis('Gemini emotsiya tahlilini yakunlamadi.')
         by_id = {s['id']: s for s in group}
-        for perf in data.performances:
-            if perf.segmentId in by_id:
-                perf.events = [cue for ev in perf.events
-                               if (cue := _event_in_turn(ev, by_id[perf.segmentId], start))]
-        validate_result(data,group,start,end)
-        for performance in data.performances:
+        valid = _valid_rows(candidate, by_id)
+        missing = [s for s in group if s['id'] not in valid]
+        for performance in valid.values():
+            performance.events = [cue for ev in performance.events
+                                  if (cue := _event_in_turn(ev, by_id[performance.segmentId], start))]
+        validate_result(Analysis(performances=list(valid.values())),
+                        [by_id[sid] for sid in valid], start, end)
+        for performance in valid.values():
             item=performance.model_dump()
             item['events']=[dict(kind=e.kind,start=round(start+e.start,3),end=round(start+e.end,3)) for e in performance.events]
             item['frames']=image_files
             item['manualReviewRequired']=True
             items.append(item)
-        return items
+        if missing:
+            if depth >= 2:
+                raise IncompleteEmotionAnalysis(
+                    f'Gemini {start:.1f} soniya atrofidagi dialog uchun emotsiya tahlilini '
+                    'qaytarmadi. Qayta urining.')
+            size = 4 if depth == 0 else 1
+            for pos in range(0, len(missing), size):
+                context.check_stop()
+                items.extend(analyze_group(missing[pos:pos+size], depth+1))
+        results = {item['segmentId']: item for item in items}
+        return [results[s['id']] for s in group]
 
-    for index, items in enumerate(ordered_requests(groups, analyze_group, context.check_stop)):
-        performances.extend(items)
-        context.report(int(100*(index+1)/len(groups)))
+    def indexed(pair):
+        index, group = pair
+        return index, analyze_group(group)
+
+    completed = [None] * len(groups)
+    workers = settings.gemini_parallel_requests
+    requests = ordered_requests(enumerate(groups), indexed, context.check_stop,
+                                workers=workers, completion_order=True)
+    for count, (index, items) in enumerate(requests, 1):
+        completed[index] = items
+        context.report(int(100*count/len(groups)))
+        # No new emotion requests remain to be submitted once a slot is spare.
+        if 0 < len(groups) - count < workers:
+            start_first_draft(root, context, [p for batch in completed if batch for p in batch])
+    performances = [p for batch in completed for p in batch]
     result=dict(performances=performances,model=settings.gemini_analysis_model,manualReviewRequired=True)
     temporary=output/'emotions.tmp'
     temporary.write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')

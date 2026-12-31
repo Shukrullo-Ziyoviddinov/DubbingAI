@@ -286,12 +286,24 @@ def synthesize(path: Path, context) -> dict:
         navoiy_refs = extract_speaker_references(root)
     results = []
     cached_hits = 0
+    prepared_hits = 0
     generated_count = 0
     failed_count = 0
 
     from app.services.gemini_client import ordered_requests
 
+    stream = None
+    stages = [stage.name for stage in getattr(context, 'stages', ())]
+    if (provider == 'navoiy' and not manifest_path.exists() and hasattr(context, 'resources')
+            and 'synthesizing_tts' in stages
+            and stages[stages.index('synthesizing_tts')+1:][:1] == ['synchronizing_audio']
+            and len(segments) > 2 and len({seg['id'] for seg in segments}) == len(segments)
+            and segments == sorted(segments, key=lambda seg: (float(seg['start']), seg['id']))):
+        from app.services.synchronization import AlignmentStream
+        stream = AlignmentStream(path, context, results)
+
     def render_line(index):
+        nonlocal prepared_hits
         seg = segments[index]
         seg_id = seg['id']
         if not SAFE_ID.match(seg_id):
@@ -318,6 +330,10 @@ def synthesize(path: Path, context) -> dict:
                           'voice': voice, 'file': f'tts/{seg_id}.wav'}
                 return cached, None, None
         try:
+            edited = getattr(context, 'edited_speech', {}).pop(seg_id, None) if provider == 'navoiy' else None
+            if edited and edited[0] == key:
+                prepared_hits += 1
+                return None, (seg_id, speaker_id, voice, model, key, wav_path), edited[1]
             early = getattr(context, 'early_speech', {}).pop(seg_id, None) if provider == 'navoiy' else None
             result = early[1] if early and early[0] == key else render()
         except Exception as exc:
@@ -392,16 +408,22 @@ def synthesize(path: Path, context) -> dict:
                 ))
                 _write_manifest(output_dir, dict(provider=provider, model=default_model, segments=results))
 
+            if stream is not None and not failed_count and index + 1 < len(segments):
+                stream.advance()
+
     _write_manifest(output_dir, dict(provider=provider, model=default_model, segments=results))
     if failed_count:
         raise ValueError(f'{failed_count} ta segment uchun TTS audio generatsiyasi yakunlanmadi')
 
+    if stream is not None:
+        context.alignment_stream = stream
     total_duration = round(sum(item.get('durationSeconds', 0.0) for item in results), 3)
     return dict(
         file='tts/manifest.json',
         segmentCount=len(results),
         generatedCount=generated_count,
         cachedCount=cached_hits,
+        preparedEditCount=prepared_hits,
         failedCount=failed_count,
         totalDurationSeconds=total_duration,
     )

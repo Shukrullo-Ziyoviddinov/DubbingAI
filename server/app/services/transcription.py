@@ -96,6 +96,9 @@ def transcribe(path, context):
         stems.append((file, offset, duration))
         offset += duration
 
+    from app.services.speaker_detection import start_speaker_analysis
+    start_speaker_analysis(context, stems)
+
     def windows():
         for part_no, (file, base, duration) in enumerate(stems):
             with sf.SoundFile(file) as audio:

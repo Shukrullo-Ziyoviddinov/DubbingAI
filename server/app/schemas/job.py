@@ -63,6 +63,8 @@ class Job(JobInput):
     originalFileName: str = ""
     inputFileKey: str | None = None
     outputFileKey: str | None = None
+    r2Input: dict | None = None
+    r2Output: dict | None = None
     durationSeconds: float = 0
     estimatedCost: float | None = None
     actualCost: float | None = None

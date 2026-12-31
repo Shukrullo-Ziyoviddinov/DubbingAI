@@ -18,6 +18,77 @@ def _write_tone(path, seconds: float, freq: float = 220.0, sr: int = 24000):
     sf.write(path, audio, sr, subtype='PCM_16')
 
 
+def test_stream_overlaps_only_text_request_and_keeps_timing_edit(tmp_path, monkeypatch):
+    from contextlib import ExitStack
+    from threading import Event, get_ident
+    from app.services import synchronization as sync, tts, navoiy_tts
+
+    path = tmp_path/'input/video.mp4'
+    (tmp_path/'translated').mkdir()
+    script = tmp_path/'translated/dialogue_uz.json'
+    segments = [dict(id=f's{i}', start=i*2., end=i*2.+1., text='Salom.') for i in range(5)]
+    segments[0]['text'] = 'Bu juda ham uzun tarjima qilingan matn.'
+    script.write_text(json.dumps(dict(segments=segments)))
+    monkeypatch.setattr(sync.settings, 'gemini_translation_model', 'test')
+    monkeypatch.setattr(sync.settings, 'tts_verification', 'off')
+    monkeypatch.setattr(navoiy_tts, 'extract_speaker_references', lambda root: {})
+    monkeypatch.setattr(sync, 'timing_edit_allowed', lambda *args: True)
+    started, release = Event(), Event()
+    owner = get_ident()
+    calls = []
+
+    def generate(root, model, payload):
+        assert get_ident() != owner
+        calls.append(model)
+        started.set()
+        assert release.wait(5)
+        data = dict(segmentId='s0', shortText='Qisqa gap.', note='')
+        return {'candidates':[{'finishReason':'STOP','content':{'parts':[{'text':json.dumps(data)}]}}]}
+
+    def render(sid):
+        assert get_ident() == owner
+        if sid == 's2':
+            assert started.wait(5)
+            release.set()
+        seconds = 3. if sid == 's0' else .8
+        f = tmp_path/(sid+'.wav')
+        _write_tone(f, seconds)
+        return f.read_bytes(), dict(durationSeconds=seconds)
+
+    monkeypatch.setattr(tts, '_navoiy_line', lambda root, ctx, seg, *args:
+                        ('A', 'voice', seg['id'], lambda: render(seg['id'])))
+    monkeypatch.setattr(sync, 'prepare_take', lambda *args: ('edited', lambda: render('edit')))
+    with ExitStack() as stack:
+        ctx = SimpleNamespace(doc={'ttsProvider':'navoiy'}, resources=stack, generate=generate,
+            stages=[SimpleNamespace(name=n) for n in ('synthesizing_tts', 'synchronizing_audio')],
+            report=lambda n: None, check_stop=lambda: None)
+        tts.synthesize(path, ctx)
+        result = align_speech(path, ctx)
+        assert result['earlyTimingRequests'] == result['condensedCount'] == 1
+        assert calls == ['test']
+        assert json.loads(script.read_text())['segments'][0]['text'] == 'Qisqa gap.'
+        assert json.loads((tmp_path/'tts/manifest.json').read_text())['segments'][0]['cacheKey'] == 'edited'
+        track = tmp_path/result['audioFile']
+        expected = track.read_bytes()
+        assert align_speech(path, ctx)['reusedAudioCount'] == 5
+        assert track.read_bytes() == expected
+        # A retry has a new pipeline object. The saved WAV and audit must
+        # still be reusable without changing the assembled speech at all.
+        del ctx.alignment_cache
+        assert align_speech(path, ctx)['reusedAudioCount'] == 5
+        assert track.read_bytes() == expected
+        _write_tone(tmp_path/'tts/s4.wav', .8, 320.)
+        assert align_speech(path, ctx)['reusedAudioCount'] == 4
+        assert track.read_bytes() != expected
+        _write_tone(tmp_path/'sync/segments/s2.wav', .8, 450.)
+        assert align_speech(path, ctx)['reusedAudioCount'] == 4
+        # A longer replacement shifts the next speaker's available window.
+        _write_tone(tmp_path/'tts/s3.wav', 2.8)
+        assert align_speech(path, ctx)['reusedAudioCount'] == 3
+        rows = json.loads((tmp_path/'sync/manifest.json').read_text())['segments']
+        assert rows[4]['alignedStart'] >= rows[3]['alignedEnd']
+
+
 def _pcm_response(seconds: float = 0.8, sr: int = 24000) -> dict:
     frames = int(round(seconds * sr))
     # Audible synthetic tone with a quiet tail, not a silent DC offset.

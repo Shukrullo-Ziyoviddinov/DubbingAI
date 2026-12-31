@@ -1,5 +1,25 @@
 import { useEffect, useRef, useState } from 'react'
-import { api, uploadVideo } from '../services/api'
+import { API_BASE, api, uploadVideo } from '../services/api'
+
+const lastJob = 'dubbing:lastJob:' + API_BASE
+const validId = id => /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id)
+
+function restoreJob() {
+  const linked = new URLSearchParams(location.hash.slice(1)).get('job')
+  return [linked, sessionStorage.getItem('jobId'), localStorage.getItem(lastJob)].find(validId) || null
+}
+
+function rememberJob(id) {
+  sessionStorage.setItem('jobId', id)
+  localStorage.setItem(lastJob, id)
+  if (location.hash === '#job=' + id) history.replaceState(null, '', location.pathname + location.search)
+}
+
+function forgetJob(id) {
+  if (sessionStorage.getItem('jobId') === id) sessionStorage.removeItem('jobId')
+  if (localStorage.getItem(lastJob) === id) localStorage.removeItem(lastJob)
+  if (location.hash === '#job=' + id) history.replaceState(null, '', location.pathname + location.search)
+}
 
 export default function useDubbingJob() {
   const [health, setHealth] = useState(null)
@@ -17,7 +37,7 @@ export default function useDubbingJob() {
     return () => { active = false; clearInterval(timer) }
   }, [])
 
-  const [tracked, track] = useState(() => sessionStorage.getItem('jobId'))
+  const [tracked, track] = useState(restoreJob)
   const [offline, setOffline] = useState(false)
   const polling = !job || ['queued','processing','uploading'].includes(job.status)
   useEffect(() => {
@@ -28,12 +48,21 @@ export default function useDubbingJob() {
       try {
         const result = await api('jobs/' + tracked)
         if (active) {
+          if (result.purgeAt || result.status === 'expired') {
+            forgetJob(tracked)
+            track(null)
+            setJob(null)
+            setOffline(false)
+            return
+          }
+          if (sessionStorage.getItem('jobId') !== tracked || location.hash === '#job=' + tracked ||
+              !localStorage.getItem(lastJob)) rememberJob(tracked)
           setJob(result)
           setOffline(false)
         }
       } catch (err) {
         if (active && err.status === 404) {
-          sessionStorage.removeItem('jobId')
+          forgetJob(tracked)
           track(null)
           setJob(null)
           setOffline(false)
@@ -70,7 +99,7 @@ export default function useDubbingJob() {
     let current = job
     try {
       current = current || await api('jobs', 'POST', languages)
-      sessionStorage.setItem('jobId', current.jobId)
+      rememberJob(current.jobId)
       track(current.jobId)
       setJob(current)
       controller.current = new AbortController()
@@ -99,7 +128,7 @@ export default function useDubbingJob() {
     setError('')
     try {
       await api('jobs/' + job.jobId, 'DELETE')
-      sessionStorage.removeItem('jobId')
+      forgetJob(job.jobId)
       track(null)
       setOffline(false)
       setJob(null)
