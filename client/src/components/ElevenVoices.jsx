@@ -65,12 +65,12 @@ export default function ElevenVoices({password}) {
 
   return <section className="coming-soon admin-card">
     <div className="row">
-      <h2>ElevenLabs ovozlari</h2>
+      <h2>ElevenLabs · O‘zbekcha ovozlar</h2>
       <button className="refresh-btn" disabled={busy} onClick={()=>{
         setBusy(true); setPlaying(''); setError(''); setMessage(''); setRefresh(n=>n+1)
       }}>Yangilash</button>
     </div>
-    <p>Namunani tinglab, dublyajda ishlatiladigan ovozlarni belgilang. Tayyor namunalar kredit sarflamaydi.</p>
+    <p>Hisobingiz va ElevenLabs kutubxonasidagi o‘zbekcha ovozlar. Namunani tinglab, dublyaj uchun ovozlarni belgilang. Namunalar kredit sarflamaydi.</p>
     <div style={{position:'sticky',top:0,background:'white',zIndex:1,padding:'10px 0'}}>
       <div className="row">
         <b>{selected.length} / {voices.length} ta ovoz faol</b>
@@ -82,7 +82,7 @@ export default function ElevenVoices({password}) {
       {error && <p role="alert" className="alert-error">{error}</p>}
     </div>
     {groups.map(([gender,title]) => {
-      const list = voices.filter(v=>v.gender===gender)
+      const list = voices.filter(v=>v.gender===gender).sort((a,b)=>a.style.localeCompare(b.style,'uz'))
       if (!list.length) return null
       const all = list.every(v=>v.enabled)
       return <div key={gender} style={{marginTop:20}}>

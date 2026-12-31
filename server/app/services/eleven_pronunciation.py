@@ -36,8 +36,12 @@ def _replace(match, rules):
     return replacement
 
 
+def correct_spelling(script):
+    return _FIX.sub(lambda m: _replace(m, _SPELLING), script)
+
+
 def prepare_text(script, voice):
-    target = _FIX.sub(lambda m: _replace(m, _SPELLING), script)
+    target = correct_spelling(script)
     if not DICTIONARY.is_file():
         return target, target
     data = json.loads(DICTIONARY.read_text(encoding='utf-8-sig'))

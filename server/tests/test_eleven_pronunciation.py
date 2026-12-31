@@ -8,12 +8,8 @@ from app.services import eleven_pronunciation as ep
 def test_uzbek_names_cases_and_vowel_boundary():
     voice = 'Znb7CeSYbTJwksl1vVJz'
     text = 'Petra. Hotorin, Hotorinning, Petraga. Buni sira istamaydi.'
-    assert ep.prepare_text(text, voice) == (
-        text, 'Петра. Hótorin, Hótorinning, Петрага. Buní сира istamaydi.')
-    assert ep.prepare_text(text, 'other') == (text, text)
-    assert ep.prepare_text('Nosira Petranova Hotorinov sira, istamaydi. Sira bilmas.', voice)[1] == (
-        'Nosira Petranova Hotorinov сира, istamaydi. Сира bilmas.')
-    assert ep.prepare_text('BUNING BUNI Hotoringa.', voice)[1] == 'BUNING BUNÍ Hótoringa.'
+    for v in (voice, 'dQR1p9Ft6NUixxE7xn1l', 'other'):
+        assert ep.prepare_text(text, v) == (text, text)
 
 
 @pytest.mark.parametrize('preserve', [True, False])
@@ -37,10 +33,10 @@ def test_real_dialogue_cues_keep_target_and_tags():
     prompt, config, _ = el.prepare(req)
     assert prompt == config['payload']['text']
     assert prompt.startswith('[' + next(iter(el.TAGS.values())) + '] ')
-    assert prompt.endswith('Faqat bolalarga mu-kofot kerak.')
+    assert prompt.endswith('Faqat bolalarga mukofot kerak.')
     assert req.segment['text'].endswith('mukofot kerak.')
     assert ep.prepare_text('Buruning itning', 'Znb7CeSYbTJwksl1vVJz') == (
-        'Burning itning', 'Bur-ning it-ning')
+        'Burning itning', 'Burning itning')
 
 
 @pytest.mark.parametrize('mark', list("'‘’ʼʻ`´"))

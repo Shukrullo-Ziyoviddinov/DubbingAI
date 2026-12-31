@@ -1,5 +1,4 @@
 """Eleven v4 Turbo only. Credentials and paid synthesis stay on the server."""
-import base64
 import hashlib
 import io
 import json
@@ -12,7 +11,7 @@ from datetime import UTC, datetime
 import httpx
 
 from app.core.config import ROOT, settings
-from app.services.eleven_pronunciation import prepare_text
+from app.services.eleven_pronunciation import prepare_text, correct_spelling
 from app.services.gemini_client import AIError
 from app.services.take_selection import select_wav
 from app.services.uzbek_dialogue import TAG
@@ -74,37 +73,71 @@ def save_enabled(ids):
     tmp.replace(SELECTION)
 
 
-def catalog(*, admin=False):
+# The library label is missing for Laylo and reversed for Javohir.
+# Both corrections were checked against their Uzbek preview recordings.
+_GENDER_OVERRIDES = {'be8NaFhayAGetAu9Itv2': 'female', 'AgD9yC0DyOI1g9AP3l45': 'male'}
+
+
+def _uzbek_voice(row, shared):
+    vid = row['voice_id']
+    labels = row if shared else row.get('labels') or {}
+    # Multilingual models can speak Uzbek even when the narrator is not Uzbek.
+    language = (labels.get('language') or row.get('language') or '').lower().replace('_', '-')
+    if language.split('-')[0] not in ('uz', 'uzb', 'uzbek') or not VOICE_ID.fullmatch(vid):
+        return None
+    if shared and (row.get('add_blocked_reason') or row.get('fiat_rate')
+                   or float(row.get('rate') or 1) > 1):
+        return None
+    gender = _GENDER_OVERRIDES.get(vid, (labels.get('gender') or '').lower())
+    if gender not in ('male', 'female'):
+        gender = 'neutral'
+    age = {'young':'young', 'middle_aged':'adult', 'old':'senior'}.get(labels.get('age'), 'unknown')
+    preview = row.get('preview_url') or ''
+    return dict(name=vid, style=row['name'], gender=gender, ageGroup=age, language='uz',
+                audioUrl=preview if preview.startswith('https://') else None)
+
+
+def _voice_pages(client, shared):
+    path = '/v1/shared-voices' if shared else '/v2/voices'
+    params = dict(page_size=100)
+    if shared:
+        params.update(language='uz', page=0)
     voices = {}
-    params = {'page_size': 100}
     seen = set()
-    with httpx.Client(timeout=15) as client:
-        while True:
-            try:
-                data = send(client, 'GET', '/v2/voices', params=params).json()
-                for row in data['voices']:
-                    vid = row['voice_id']
-                    if not VOICE_ID.fullmatch(vid):
-                        continue
-                    labels = row.get('labels') or {}
-                    gender = (labels.get('gender') or 'unknown').lower()
-                    if gender not in ('male', 'female'):
-                        gender = 'neutral'
-                    age = {'young':'young', 'middle_aged':'adult', 'old':'senior'}.get(labels.get('age'), 'unknown')
-                    preview = row.get('preview_url') or ''
-                    voices[vid] = dict(name=vid, style=row['name'], gender=gender, ageGroup=age,
-                                       audioUrl=preview if preview.startswith('https://') else None)
-                if not data.get('has_more'):
-                    break
-                token = data['next_page_token']
-                if not token or token in seen:
-                    raise ValueError()
-                seen.add(token)
-                params['next_page_token'] = token
-            except (KeyError, ValueError, TypeError, AttributeError):
-                raise ElevenError('ElevenLabs ovozlar ro‘yxati to‘liq kelmadi.') from None
+    while True:
+        data = send(client, 'GET', path, params=params).json()
+        for row in data['voices']:
+            voice = _uzbek_voice(row, shared)
+            if voice:
+                voices[voice['name']] = voice
+        if not data.get('has_more'):
+            return voices
+        if shared:
+            token = tuple(v['voice_id'] for v in data['voices'])
+            params['page'] += 1
+        else:
+            token = data['next_page_token']
+            params['next_page_token'] = token
+        if not token or token in seen:
+            raise ValueError()
+        seen.add(token)
+
+
+def catalog(*, admin=False):
+    from concurrent.futures import ThreadPoolExecutor
+    with httpx.Client(timeout=15) as client, ThreadPoolExecutor(max_workers=2) as pool:
+        library = pool.submit(_voice_pages, client, True)
+        try:
+            voices = _voice_pages(client, False)
+            for vid, row in library.result().items():
+                if vid not in voices:
+                    voices[vid] = row
+                elif not voices[vid]['audioUrl']:
+                    voices[vid]['audioUrl'] = row['audioUrl']
+        except (KeyError, ValueError, TypeError, AttributeError):
+            raise ElevenError("ElevenLabs ovozlar ro‘yxati to‘liq kelmadi.") from None
     if not voices:
-        raise ElevenError('ElevenLabs hisobida ovoz topilmadi.')
+        raise ElevenError("ElevenLabs o‘zbekcha ovozlari topilmadi.")
     enabled = enabled_ids()
     for vid, voice in voices.items():
         voice['enabled'] = enabled is None or vid in enabled
@@ -142,40 +175,37 @@ TAGS = {'anger':'angry', 'angry':'angry', 'sadness':'sad', 'sad':'sad',
         'whispering':'whispers', 'sarcasm':'sarcastic', 'laughing':'laughs'}
 
 
-def stream_audio(voice, text, check):
-    from websockets.sync.client import connect
-    from websockets.exceptions import WebSocketException, InvalidStatus
-
-    url = ('wss://api.elevenlabs.io/v1/text-to-dialogue/stream-input'
-           f'?model_id={MODEL}&language_code=uz&output_format=pcm_24000')
-    audio = bytearray()
+def stream_audio(voice, payload, check):
+    """One paid request per line. Never retry an ambiguous network failure."""
+    check()
     try:
-        with connect(url, open_timeout=15, close_timeout=3, max_size=8*1024**2) as ws:
-            ws.send(json.dumps({'voices': [voice], 'xi_api_key': headers()['xi-api-key']}))
-            check()
-            ws.send(json.dumps({'inputs': [dict(voice_id=voice, text=text, new_turn=False)]},
-                               ensure_ascii=False))
-            ws.send(json.dumps({'close_socket': True}))
-            deadline = time.monotonic() + 90
-            while time.monotonic() < deadline:
-                check()
-                try:
-                    msg = json.loads(ws.recv(timeout=2))
-                except TimeoutError:
-                    continue
-                if not isinstance(msg, dict) or msg.get('error') or msg.get('type') == 'error':
-                    raise ElevenError('ElevenLabs v4 Turbo so‘rovni rad etdi. Ovoz, kredit va kalit ruxsatlarini tekshiring.')
-                if msg.get('audio'):
-                    audio.extend(base64.b64decode(msg['audio'], validate=True))
-                if len(audio) > 24*1024**2:
-                    raise ElevenError('ElevenLabs dialogi juda uzun.')
-                if msg.get('is_final') is True:
-                    return bytes(audio)
-            raise ElevenError('ElevenLabs javobi tugamadi. Kredit sarfini tekshiring.')
-    except InvalidStatus as exc:
-        raise ElevenError(f'ElevenLabs v4 Turbo ulanish xatosi (HTTP {exc.response.status_code}).') from None
-    except (OSError, WebSocketException, ValueError, TypeError):
-        raise ElevenError('ElevenLabs audio oqimi uzildi. Kredit sarfini tekshiring.') from None
+        with httpx.Client(timeout=90) as client:
+            response = send(client, 'POST', '/v1/text-to-speech/' + voice,
+                            params={'output_format': 'pcm_24000'}, json=payload)
+    except httpx.HTTPError:
+        raise ElevenError("ElevenLabs audio oqimi uzildi.") from None
+    data = response.content
+    if (response.headers.get('content-type', '').split(';')[0] not in
+            ('audio/pcm', 'application/octet-stream', 'audio/raw') or len(data) > 24*1024**2):
+        raise ElevenError("ElevenLabs PCM audio qaytarmadi.")
+    return data
+
+
+def dialogue_context(segment, neighbors):
+    """Only use contiguous lines of the same identified speaker as silent context."""
+    ids = segment.get('speakerIds') or []
+    if len(ids) != 1 or ids[0] in ('UNKNOWN', '', None) or not neighbors:
+        return {}
+    result = {}
+    for field, other in zip(('previous_text', 'next_text'), neighbors):
+        if not other or other.get('speakerIds') != ids:
+            continue
+        first, last = (other, segment) if field == 'previous_text' else (segment, other)
+        if 0 <= float(last['start']) - float(first['end']) <= 2:
+            text = correct_spelling(TAG.sub('', other['text']).strip())
+            if text:
+                result[field] = text[-300:] if field == 'previous_text' else text[:300]
+    return result
 
 
 def prepare(request):
@@ -194,8 +224,10 @@ def prepare(request):
                 tags.append(tag)
     expected, pronunciation = prepare_text(expected, request.voice)
     text = ' '.join([f'[{t}]' for t in tags[:2]] + [pronunciation])
-    payload = dict(model_id=MODEL, language_code='uz', text=text)
-    config = dict(version=1, format='pcm_24000', verification=request.verification,
+    payload = dict(model_id=MODEL, language_code='uz', text=text,
+                   voice_settings=dict(stability=0.5, similarity_boost=0.75),
+                   **dialogue_context(request.segment, perf.get('neighbors')))
+    config = dict(version=2, format='pcm_24000', verification=request.verification,
                   revision=perf.get('takeRevision', 0), payload=payload, target=perf['targetSeconds'],
                   source=perf.get('sourceDelivery', {}))
 
@@ -214,7 +246,7 @@ def prepare(request):
                                            sort_keys=True).encode()).hexdigest()
         path = cache / (digest + '.pcm')
         hit = path.is_file() and path.resolve() == path
-        raw = path.read_bytes() if hit else stream_audio(request.voice, text, request.context.check_stop)
+        raw = path.read_bytes() if hit else stream_audio(request.voice, payload, request.context.check_stop)
         if len(raw) < 2 or len(raw) % 2 or raw.startswith((b'RIFF', b'ID3')):
             raise ElevenError('ElevenLabs noto‘g‘ri audio format qaytardi.')
         if not hit:

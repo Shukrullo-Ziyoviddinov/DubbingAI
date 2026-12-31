@@ -118,16 +118,17 @@ def _refine_interval(files: list[tuple[Path, float, float]], orig_start: float, 
     return round(refined_start, 3), round(refined_end, 3), True
 
 
+def _leading_silence(data, sr):
+    active = np.flatnonzero(np.abs(data) > 0.005)
+    return max(0, int(active[0]) - round(.060 * sr)) if len(active) else 0
+
+
 def _trim_edge_silence(wav_path: Path) -> None:
     """Trim only leading near-zero silence so speech starts on onset without cutting off endings."""
     data, sr = sf.read(wav_path, dtype='float32')
     if data.ndim > 1:
         data = data.mean(axis=1)
-    active = np.where(np.abs(data) > 0.005)[0]
-    if not len(active):
-        return
-    pad = int(round(0.060 * sr))
-    start = max(0, int(active[0]) - pad)
+    start = _leading_silence(data, sr)
     if start > 0:
         tmp = wav_path.with_suffix('.trim.wav')
         sf.write(tmp, data[start:], sr, subtype='PCM_16')
@@ -536,6 +537,10 @@ def _alignment_steps(path, context, stream=None):
         # only nearby silence and leave a gap before the next non-overlapping turn.
         next_start = float(next_seg['start']) if next_seg else None
         deadline = speech_deadline(orig_end, next_start, video_duration)
+        eleven = context.doc.get('ttsProvider') == 'elevenlabs'
+        if eleven and next_start is not None and next_start > orig_end + 1.14:
+            # Use nearby silence before accelerating, still respecting shots and replies.
+            deadline = max(deadline, min(orig_end + 1.45, next_start - .14))
         if scene_end is not None:
             deadline = min(deadline, max(orig_end, scene_end + 0.12))
         if next_start is not None and float(seg['end']) <= next_start + 0.05:
@@ -577,13 +582,18 @@ def _alignment_steps(path, context, stream=None):
             earliest = max(0.0, orig_start - lead, prev_end + required_gap if prev_end else 0.0)
             aligned_start = min(aligned_start, max(earliest, deadline - tts_duration))
             slot_duration = max(0.1, deadline - aligned_start)
-        ratio = tts_duration / slot_duration
+        audible_duration = tts_duration
+        if eleven and tts_duration > slot_duration:
+            # The same leading padding is removed after stretching.
+            samples, sr = sf.read(src_wav, dtype='float32', always_2d=True)
+            audible_duration -= _leading_silence(samples.mean(axis=1), sr) / sr
+        ratio = audible_duration / slot_duration
         tempo = min(ratio, MAX_NATURAL_TEMPO) if ratio > 1.01 else 1.0
 
         from app.services.tts import resolve_voice_attributes
 
         assigned_sp = ((context.doc.get('voiceAssignments') or {}).get(speaker_id) or {})
-        eff_prov = 'navoiy' if ((context.doc.get('ttsProvider') or settings.tts_provider) == 'navoiy' or tts_item.get('model') == 'navoiy-tts') else 'gemini'
+        eff_prov = 'elevenlabs' if eleven else ('navoiy' if ((context.doc.get('ttsProvider') or settings.tts_provider) == 'navoiy' or tts_item.get('model') == 'navoiy-tts') else 'gemini')
         _, _, pitch_semitones = resolve_voice_attributes(
             tts_item.get('voice', ''), assigned_sp, provider=eff_prov, is_override=bool(seg.get('voiceOverride'))
         )

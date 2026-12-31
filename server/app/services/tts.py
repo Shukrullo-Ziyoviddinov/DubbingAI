@@ -189,6 +189,8 @@ def prepare_take(root, context, segment, perf, voice, model, speaker_id, assigne
                         neighbors = (lines[i-1] if i else None, lines[i+1] if i+1 < len(lines) else None)
                         break
         perf = direct(segment, perf, clip, *(neighbors or (None, None)))
+    if provider == 'elevenlabs':
+        perf['neighbors'] = neighbors
     request = TakeRequest(root, context, segment, perf, voice, model, speaker_id, gender, age,
                           identity, repair, refs)
     prompt, config, run = _adapter(provider).prepare(request)

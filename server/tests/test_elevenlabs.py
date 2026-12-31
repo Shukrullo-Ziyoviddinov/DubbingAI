@@ -1,13 +1,10 @@
-import base64
 import json
 import wave
-from contextlib import nullcontext
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from pydantic import SecretStr
-from websockets.sync import client
 
 from app.services import elevenlabs_tts as el, tts
 from app.schemas.job import JobInput
@@ -26,7 +23,7 @@ def test_admin_preview_and_public_selection(monkeypatch):
     app = FastAPI()
     app.include_router(voices.router)
     monkeypatch.setattr(el.settings, 'admin_password', SecretStr('test-password'))
-    rows = [dict(voice_id=k, name=k, labels={'gender':g}, preview_url='https://example.org/'+k+'.mp3')
+    rows = [dict(voice_id=k, name=k, labels={'gender':g,'language':'uz'}, preview_url='https://example.org/'+k+'.mp3')
             for k,g in [('a','male'), ('b','female'), ('c','male'), ('d','neutral')]]
     monkeypatch.setattr(el, 'send', lambda *a, **kw: el.httpx.Response(200,json={'voices':rows}))
     with TestClient(app) as c:
@@ -53,16 +50,41 @@ def test_catalog_and_cast(monkeypatch):
         el.headers()
     monkeypatch.setattr(el.settings, 'elevenlabs_api_key', SecretStr('unit-test'))
     def call(self, method, url, **opts):
+        if url.endswith('/v1/shared-voices'):
+            return el.httpx.Response(200, json={'voices':[]})
         assert method == 'GET' and url.endswith('/v2/voices')
         more = 'next_page_token' not in opts['params']
         gender = 'male' if more else 'female'
         return el.httpx.Response(200, json={'voices':[dict(voice_id=gender, name=gender,
-            labels={'gender':gender})], 'has_more':more, 'next_page_token':'page2'})
+            labels={'gender':gender,'language':'uz'})], 'has_more':more, 'next_page_token':'page2'})
     monkeypatch.setattr(el.httpx.Client, 'request', call)
     job = JobInput(ttsProvider='elevenlabs', elevenlabsVoices={'female':['female']})
     result = el.cast([dict(id='A',gender='female'),dict(id='B',gender='male')], {}, job.elevenlabsVoices)
     assert result['A']['voice'] == 'female' and result['B']['voice'] == 'male'
     assert result['A']['model'] == 'eleven_v4_turbo'
+
+
+def test_uzbek_library_merges_pages_without_foreign_voices(monkeypatch):
+    def send(client, method, path, params):
+        assert method == 'GET'
+        if path == '/v2/voices':
+            rows = [dict(voice_id='saved', name='Saved', labels=dict(language='uz-UZ', gender='male')),
+                    dict(voice_id='en', name='Other', labels=dict(language='en', gender='female'),
+                         verified_languages=[dict(language='uz')])]
+            return el.httpx.Response(200,json={'voices':rows})
+        assert params['language'] == 'uz'
+        page = params['page']
+        rows = [[dict(voice_id='saved', name='Duplicate', language='uz', gender='male'),
+                 dict(voice_id='be8NaFhayAGetAu9Itv2',name='Laylo',language='uz',gender='')],
+                [dict(voice_id='AgD9yC0DyOI1g9AP3l45',name='Javohir',language='uz',gender='female'),
+                 dict(voice_id='blocked',name='Blocked',language='uz',add_blocked_reason='unavailable'),
+                 dict(voice_id='other',name='Other',language='ru',gender='male')]][page]
+        return el.httpx.Response(200,json={'voices':rows, 'has_more':page==0})
+    monkeypatch.setattr(el, 'send', send)
+    el.save_enabled(['en', 'be8NaFhayAGetAu9Itv2'])
+    assert [(v['style'],v['gender']) for v in el.catalog(admin=True).values()] == [
+        ('Saved','male'), ('Laylo','female'), ('Javohir','male')]
+    assert list(el.catalog()) == ['be8NaFhayAGetAu9Itv2']
 
 
 def test_stream_and_retry(tmp_path, monkeypatch):
@@ -71,41 +93,55 @@ def test_stream_and_retry(tmp_path, monkeypatch):
     monkeypatch.setattr(el.settings, 'tts_verification', 'off')
     sent = []
     pcm = (np.sin(np.arange(24000)*.07)*4000).astype('<i2').tobytes()
-    def connect(url, **opts):
-        assert 'text-to-dialogue/stream-input?model_id=eleven_v4_turbo&language_code=uz' in url
-        assert 'pcm_24000' in url
-        replies = iter([json.dumps({'audio':base64.b64encode(part).decode()})
-                        for part in (pcm[:16000],pcm[16000:])] + ['{"is_final":true}'])
-        return nullcontext(SimpleNamespace(send=lambda s:sent.append(json.loads(s)),
-                                           recv=lambda timeout:next(replies)))
-    monkeypatch.setattr(client, 'connect', connect)
+    def call(self, method, url, **opts):
+        assert method == 'POST' and '/v1/text-to-speech/' in url
+        assert opts['params']['output_format'] == 'pcm_24000'
+        payload = opts['json']
+        assert payload['model_id'] == 'eleven_v4_turbo'
+        assert payload['language_code'] == 'uz'
+        assert payload['voice_settings'] == {'stability':.5, 'similarity_boost':.75}
+        assert 'previous_text' not in payload and 'next_text' not in payload
+        sent.append(payload)
+        return el.httpx.Response(200,content=pcm,headers={'content-type':'audio/pcm'})
+    monkeypatch.setattr(el.httpx.Client, 'request', call)
     ctx = SimpleNamespace(doc=dict(ttsProvider='elevenlabs',voiceAssignments={
         s:dict(voice=s, model=el.MODEL) for s in ('SPK_1','SPK_2')}),
         report=lambda n:None, check_stop=lambda:None)
     path = root/'input/video.mp4'
     assert tts.synthesize(path, ctx)['generatedCount'] == 2
-    assert len(sent) == 6
-    texts = [m['inputs'][0]['text'] for m in sent if 'inputs' in m]
+    assert len(sent) == 2
+    texts = [m['text'] for m in sent]
     assert any('[excited]' in text for text in texts)
     with wave.open(str(root/'tts/seg_001.wav')) as wav:
         assert wav.getframerate() == 24000 and wav.readframes(24000) == pcm
-    assert tts.synthesize(path,ctx)['cachedCount'] == 2 and len(sent) == 6
+    assert tts.synthesize(path,ctx)['cachedCount'] == 2 and len(sent) == 2
     f = root/'translated/dialogue_uz.json'
     script = json.loads(f.read_text())
     script['segments'][0]['takeRevision'] = 1
     f.write_text(json.dumps(script))
-    assert tts.synthesize(path,ctx)['generatedCount'] == 1 and len(sent) == 9
+    assert tts.synthesize(path,ctx)['generatedCount'] == 1 and len(sent) == 3
     assert 'unit-test' not in (root/'tts/manifest.json').read_text()
 
 
 def test_stream_failure_never_exposes_secret_or_retries(monkeypatch):
     monkeypatch.setattr(el.settings,'elevenlabs_api_key',SecretStr('secret-key'))
     sent = []
-    ws = SimpleNamespace(send=sent.append, recv=lambda timeout:'{"error":"secret-key"}')
-    monkeypatch.setattr(client,'connect',lambda *a,**k:nullcontext(ws))
+    def fail(*args,**kwargs):
+        sent.append(1)
+        return el.httpx.Response(500, text='secret-key')
+    monkeypatch.setattr(el.httpx.Client,'request',fail)
     with pytest.raises(el.ElevenError) as err:
-        el.stream_audio('id', 'Salom', lambda: None)
-    assert 'secret-key' not in str(err.value) and len(sent)==3
+        el.stream_audio('id', {'text':'Salom'}, lambda: None)
+    assert 'secret-key' not in str(err.value) and len(sent)==1
+
+
+def test_neighbor_context():
+    a = dict(start=0,end=1,text='[sad] Buni',speakerIds=['a'])
+    b = dict(start=1.3,end=2,text='sira',speakerIds=['a'])
+    c = dict(start=3,end=4,text='Hotorin',speakerIds=['a'])
+    assert el.dialogue_context(b,(a,c)) == {'previous_text':'Buni','next_text':'Hotorin'}
+    assert not el.dialogue_context(b,(dict(a,speakerIds=['b']),dict(c,start=5)))
+    assert not el.dialogue_context(dict(b,speakerIds=['UNKNOWN']),(a,c))
 
 
 def test_paid_audio_survives_interrupted_publication(monkeypatch, tmp_path):
