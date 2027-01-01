@@ -12,6 +12,7 @@ import httpx
 
 from app.core.config import ROOT, settings
 from app.services.eleven_pronunciation import prepare_text, correct_spelling
+from app.services.eleven_direction import TAGS, direct
 from app.services.gemini_client import AIError
 from app.services.take_selection import select_wav
 from app.services.uzbek_dialogue import TAG
@@ -169,12 +170,6 @@ def cast(speakers, existing, defaults):
     return result
 
 
-TAGS = {'anger':'angry', 'angry':'angry', 'sadness':'sad', 'sad':'sad',
-        'fear':'scared', 'surprise':'surprised', 'joy':'happy', 'excitement':'excited',
-        'excited':'excited', 'crying':'crying', 'shouting':'shouts',
-        'whispering':'whispers', 'sarcasm':'sarcastic', 'laughing':'laughs'}
-
-
 def stream_audio(voice, payload, check):
     """One paid request per line. Never retry an ambiguous network failure."""
     check()
@@ -215,15 +210,8 @@ def prepare(request):
     expected = TAG.sub('', request.segment['text']).strip()
     if not expected:
         raise ElevenError('ElevenLabs uchun dialog matni bo‘sh.')
-    tags = []
-    for field in ('delivery', 'emotion'):
-        values = perf.get(field) or []
-        for value in ([values] if isinstance(values, str) else values):
-            tag = TAGS.get(str(value).lower())
-            if tag and tag not in tags:
-                tags.append(tag)
     expected, pronunciation = prepare_text(expected, request.voice)
-    text = ' '.join([f'[{t}]' for t in tags[:2]] + [pronunciation])
+    text, tags = direct(pronunciation, request.segment, perf)
     payload = dict(model_id=MODEL, language_code='uz', text=text,
                    voice_settings=dict(stability=0.5, similarity_boost=0.75),
                    **dialogue_context(request.segment, perf.get('neighbors')))
@@ -269,7 +257,7 @@ def prepare(request):
         except ValueError:
             raise ElevenError('ElevenLabs ovozini tekshirib bo‘lmadi. Dialogni tekshiring.') from None
         meta.update(provider='elevenlabs', scriptText=request.segment['text'], pronunciationText=pronunciation,
-                    takeRevision=config['revision'], speechStyle=tags[:2])
+                    takeRevision=config['revision'], speechStyle=tags)
         return wav, meta
 
     return text, config, run

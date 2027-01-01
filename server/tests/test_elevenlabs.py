@@ -111,7 +111,7 @@ def test_stream_and_retry(tmp_path, monkeypatch):
     assert tts.synthesize(path, ctx)['generatedCount'] == 2
     assert len(sent) == 2
     texts = [m['text'] for m in sent]
-    assert any('[excited]' in text for text in texts)
+    assert any('[shouts, excited]' in text for text in texts)
     with wave.open(str(root/'tts/seg_001.wav')) as wav:
         assert wav.getframerate() == 24000 and wav.readframes(24000) == pcm
     assert tts.synthesize(path,ctx)['cachedCount'] == 2 and len(sent) == 2

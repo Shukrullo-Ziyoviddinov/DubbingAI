@@ -549,6 +549,14 @@ def _alignment_steps(path, context, stream=None):
             deadline = min(deadline, video_duration)
         slot_duration = max(0.1, deadline - aligned_start)
         tts_duration = float(sf.info(src_wav).duration)
+        if eleven and not orig_overlapped:
+            from app.services.eleven_direction import lead_duration
+            lead = lead_duration(seg, emotions_by_id.get(seg_id) or {}, tts_item.get('speechStyle'))
+            if lead:
+                earliest = max(0, prev_end + required_gap if prev_end else 0,
+                               sc_start if scene_end is not None else 0)
+                aligned_start = min(aligned_start, max(earliest, orig_start - lead))
+                slot_duration = max(.1, deadline - aligned_start)
         condensed = False
         regenerated = False
         used_text = seg['text']
