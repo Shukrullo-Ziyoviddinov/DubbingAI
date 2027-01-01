@@ -103,7 +103,77 @@ def test_eleven_analysis_to_payload(tmp_path):
     req=SimpleNamespace(segment=segment,voice='a',model=el.MODEL,verification=('off',),
                         performance=dict(item,targetSeconds=3))
     prompt,config,_=el.prepare(req)
-    assert prompt=='[sighs] [softly, worried] Buni sira istamaydi.'
+    assert prompt=='[sighs] [gentle clear voice, worried] Buni sira istamaydi.'
     assert config['payload']['model_id']=='eleven_v4_turbo'
     with pytest.raises(ValueError):
         analysis.Performance.model_validate(item)
+
+
+def test_compact_delivery_keeps_words_and_protects_deliberate_pauses():
+    from app.services.eleven_direction import articulate
+    script = 'Qo‘ysang-chi, iltimos. Ichsang, senga mukofot beraman.'
+    perf = dict(targetSeconds=2.32)
+    prompt = articulate('[playful] '+script, ['playful'], perf)
+    assert prompt.endswith('Qo‘ysangchi iltimos, ichsang senga mukofot beraman.')
+    assert 'iltimos. Ichsang,' in articulate(script, ['playful'], dict(perf,events=[{'kind':'pause'}]))
+    assert articulate(script, [], perf).endswith(script.replace('-chi', 'chi'))
+    assert articulate('[skeptical] Vitaminmi?', ['skeptical'], perf).endswith('Vitamin-mi?')
+    assert not perform('Men seni juda yaxshi ko‘raman.', events=[dict(kind='laugh',start=11.5,end=12)])[1]
+
+
+def test_ni_before_vowel_request_preserves_script_and_emotion():
+    from app.services.eleven_direction import articulate
+    perf = dict(targetSeconds=6)
+    script = 'Rostini ayt-chi. Ismini aytchi. Eshikni och-chi. Kitobni olib kelchi.'
+    req = SimpleNamespace(segment=dict(text=script, start=0, end=6), voice='a',
+                          model=el.MODEL, verification=('off',), performance=perf)
+    prompt, config, _ = el.prepare(req)
+    assert prompt == 'Rostini aytchi. Ismini aytchi. Eshikni ochchi. Kitobni olib kelchi.'
+    assert config['payload']['text'] == prompt
+    assert req.segment['text'] == script
+    assert articulate('[curious] Rostini ayt chi, sen-chi?', ['curious'], perf) == (
+        '[curious] Rostini aytchi, senchi?')
+    assert articulate('[inhales] [whispers] Gapini eshit-chi!', ['inhales', 'whispers'], perf) == (
+        '[brief inhale] [clear stage whisper, crisp diction] Gapini eshitchi!')
+    for line in ('Rostini aytdi.', 'Ismini eshitdim.', 'Nega indamading?',
+                 'Necha kishi keldi?', 'Kitobni ochgan ishchi.'):
+        assert articulate(line, [], perf) == line
+    assert articulate('Buni ol. Sen-chi?', [], perf) == '[light, unstressed endings] Buni ol. Senchi?'
+    assert articulate('Buni o‘yla-chi.', [], perf) == 'Buni o‘ylachi.'
+
+
+def test_particle_chi_at_normal_speed_and_with_direction():
+    from app.services.eleven_direction import articulate
+    perf = dict(targetSeconds=8)
+    for script, spoken in [
+        ('Menga aytchi.', 'Menga aytchi.'),
+        ('Sen-chi?', 'Senchi?'),
+        ('Qo‘ysang chi!', 'Qo‘ysangchi!'),
+        ('Ertaga kelsangizchi?', 'Ertaga kelsangizchi?'),
+        ('Kitobim‑chi? Bir ko‘r-chi.', 'Kitobimchi? Bir ko‘rchi.'),
+        ('Ayt-chi, nima dedi?', 'Aytchi, nima dedi?'),
+    ]:
+        assert articulate(script, [], perf) == '[light, unstressed endings] ' + spoken
+    assert articulate('[inhales] [whispers] Sen-chi?', ['inhales', 'whispers'], perf) == (
+        '[brief inhale] [clear stage whisper, crisp diction, unstressed endings] Senchi?')
+    for line in ('U ishchi.', 'Birinchi!', 'Qo‘riqchi?', 'Karnaychi.', 'Yozuvchi.',
+                 'U aytchiq emas.', 'U suvchi.', 'Bu yerda nechta haydovchi?'):
+        assert articulate(line, [], perf) == line
+        assert articulate('[sad] ' + line, ['sad'], perf) == '[sad] ' + line
+
+
+def test_turbo_finishing_never_drops_quiet_speech_or_reactions():
+    from app.services.eleven_audio import finish_pcm
+    word = np.full(4800, 110, dtype='<i2')
+    silence = np.zeros(12000, dtype='<i2')
+    pcm = np.concatenate([word,silence,word,silence]).tobytes()
+    normal = finish_pcm(pcm,['happy'],dict(targetSeconds=.6))
+    protected = finish_pcm(pcm,['happy'],dict(targetSeconds=.6,events=[dict(kind='breath')]))
+    assert len(normal) < len(protected) < len(pcm)
+    for raw in (normal,protected):
+        assert np.count_nonzero(np.frombuffer(raw,dtype='<i2')) == 9600
+    assert finish_pcm(pcm,[],dict(targetSeconds=.6)) == pcm
+    dynamic = (np.sin(np.arange(24000)*.61)*32765).astype('<i2').tobytes()
+    clean = finish_pcm(dynamic,['whispers'],dict(targetSeconds=1))
+    assert len(clean)==len(dynamic)
+    assert np.max(abs(np.frombuffer(clean,dtype='<i2').astype(float))) < 32767

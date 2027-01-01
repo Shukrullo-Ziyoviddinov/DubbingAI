@@ -399,6 +399,29 @@ def test_sync_uses_real_gap_instead_of_dropping_verb_ending(tmp_path):
     assert synced[0]['alignedEnd'] < synced[1]['alignedStart']
 
 
+def test_turbo_respects_cut_and_uses_gap_before_speeding_whisper(tmp_path):
+    for folder in ('translated', 'tts', 'frames'):
+        (tmp_path/folder).mkdir()
+    segments = [
+        dict(id='one',start=1.5,end=2.5,text='Sekinroq gapir.'),
+        dict(id='two',start=2.7,end=4,text='Xo‘p.'),
+    ]
+    (tmp_path/'translated/dialogue_uz.json').write_text(json.dumps(dict(segments=segments)))
+    (tmp_path/'frames/manifest.json').write_text(json.dumps(dict(scenes=[dict(start=1.3,end=3.1)])))
+    items = []
+    for sid, duration in [('one',1.55), ('two',.6)]:
+        _write_tone(tmp_path/f'tts/{sid}.wav',duration)
+        items.append(dict(segmentId=sid,speakerId='a',status='done',speechStyle=['whispers'],
+                          file=f'tts/{sid}.wav'))
+    (tmp_path/'tts/manifest.json').write_text(json.dumps(dict(segments=items)))
+    ctx = SimpleNamespace(doc=dict(durationSeconds=6,ttsProvider='elevenlabs'),
+                          report=lambda n:None,check_stop=lambda:None)
+    out = align_speech(tmp_path/'input/video.mp4',ctx)
+    first, second = json.loads((tmp_path/out['file']).read_text(encoding='utf-8'))['segments']
+    assert first['alignedStart'] == 1.3 and first['tempo'] == 1.055
+    assert first['alignedEnd'] < second['alignedStart']
+
+
 def test_sync_endpoints(client):
     main.app.state.jobs = mongomock.MongoClient(tz_aware=True).dubbing.jobs
     uid = client.post('/api/jobs', json={}).json()['jobId']

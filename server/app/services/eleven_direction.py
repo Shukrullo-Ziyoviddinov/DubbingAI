@@ -143,10 +143,90 @@ def _reactions(segment, perf, text, crowded):
         elif start+duration-b <= .10 or fraction >= .87:
             pos = len(text)
         else:
-            pos = _boundary(text, fraction)
+            # Laughter and breathing can cover a word if placed mid-phrase.
+            pos = _boundary(text, fraction, clause=True)
+            if pos is not None and abs(pos/len(text)-fraction) > .20:
+                pos = None
         if pos is not None:
             choices.append((subtle, -(b-a), pos, REACTIONS[kind]))
     return sorted(choices)
+
+
+# Explicit particle boundaries work with any Uzbek stem. Fused spellings
+# are ambiguous (ishchi, birinchi), so recognize only likely particle hosts.
+_CHI = re.compile(
+    r"(?:(?<=[^\W\d_])[\t ]*[-‐‑–][\t ]*"
+    r"|\b(?P<host>men|sen|u|biz|siz|ular|sizlar|bular|bu|endi|"
+    r"ayt|ko['‘’ʻʼ]r|boq|qara|kel|ber|ol|qil|tur|kut|eshit|o['‘’ʻʼ]yla|"
+    r"gapir|tushuntir|och|yop|o['‘’ʻʼ]qi|yoz|qani|"
+    r"[a-z'‘’ʻʼ]+(?:sang(?:iz)?|sak|sam|aylik|gin))[\t ]*)chi\b",
+    re.I,
+)
+
+
+# Preserve normal spelling and prosody across -ni + vowel boundaries.
+# An acute accent lengthens the vowel, while a line-wide "unstressed
+# endings" cue can reduce it. Keep only the particle join in these lines.
+_NI_BEFORE_VOWEL = re.compile(
+    r"[a-z]ni[ \t]+[aeiou][a-z'‘’ʻʼ]*(?:[ \t]+[a-z'‘’ʻʼ]+)?chi\b",
+    re.I | re.ASCII,
+)
+
+
+def _light_chi(text):
+    # Do not place a separate direction between the host and the particle.
+    text, hits = _CHI.subn(lambda m: (m['host'] or '') + 'chi', text)
+    if not hits:
+        return text
+    if _NI_BEFORE_VOWEL.search(text):
+        return text
+    prefix = ''
+    rest = text
+    while rest.startswith('['):
+        marker, _, after = rest.partition('] ')
+        if not after or marker[1:] not in (*REACTIONS.values(), 'brief inhale'):
+            break
+        prefix += marker + '] '
+        rest = after
+    if rest.startswith('['):
+        return prefix + rest.replace(']', ', unstressed endings]', 1)
+    return prefix + '[light, unstressed endings] ' + rest
+
+
+def articulate(text, tags, perf):
+    """Apply pronunciation and acting cues only to the Turbo request."""
+    if not tags:
+        return _light_chi(text)
+    plain = re.sub(r'\[[^]]+\]', '', text)
+    count = len(re.findall(r'[^\W\d_]', plain))
+    dense = count > 15 * max(.1, perf['targetSeconds'])
+    if len(plain.split()) == 1:
+        text = re.sub(r'(?<=n)(?=mi\?)', '-', text, flags=re.I)
+    if dense and not perf.get('events'):
+        # A rapid plea followed by a condition can use a single phrase break.
+        # Do not join arbitrary sentences, change names or remove question marks.
+        text = re.sub(r'(?<=chi),\s+iltimos\.\s+([A-Z]\w*sang(?:iz)?),\s+',
+                      lambda m: ' iltimos, ' + m[1].lower() + ' ', text)
+    def cue(match):
+        parts = match[1].split(', ')
+        if parts == ['inhales']:
+            return '[brief inhale]'
+        if 'whispers' in parts:
+            return '[clear stage whisper, ' + (parts[1] if len(parts)>1 else 'crisp diction') + ']'
+        if 'softly' in parts or 'hushed' in parts or 'muttering' in parts:
+            if 'inhales' in tags:
+                return match[0]
+            return '[gentle clear voice' + (', ' + parts[1] if len(parts)>1 else '') + ']'
+        if 'crying' in parts or 'tearful' in parts:
+            if count >= 30:
+                return '[tearful, steady articulation]'
+            return '[tearful, speaking clearly through tears]'
+        if (parts == ['skeptical'] and len(plain.split()) == 1) or parts == ['amused']:
+            return '[' + parts[0] + ', clear diction]'
+        if dense and not perf.get('events') and parts[0] in TAGS.values():
+            return '[' + match[1] + ', brisk and articulate]'
+        return match[0]
+    return _light_chi(re.sub(r'\[([^]]+)\]', cue, text))
 
 
 def direct(text, segment, perf):

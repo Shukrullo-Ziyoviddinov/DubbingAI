@@ -553,8 +553,10 @@ def _alignment_steps(path, context, stream=None):
             from app.services.eleven_direction import lead_duration
             lead = lead_duration(seg, emotions_by_id.get(seg_id) or {}, tts_item.get('speechStyle'))
             if lead:
+                # An identified breath may start before a camera cut. Never move
+                # it earlier than the original cue or over the previous speaker.
                 earliest = max(0, prev_end + required_gap if prev_end else 0,
-                               sc_start if scene_end is not None else 0)
+                               float(seg['start']) - lead)
                 aligned_start = min(aligned_start, max(earliest, orig_start - lead))
                 slot_duration = max(.1, deadline - aligned_start)
         condensed = False
@@ -587,6 +589,12 @@ def _alignment_steps(path, context, stream=None):
         if not orig_overlapped and aligned_start + tts_duration > deadline:
             # A small lead-in can preserve the final syllable at natural speed.
             lead = 0.60 if video_duration and deadline >= video_duration else 0.14
+            if eleven and not seg.get('timingEdited'):
+                # Only borrow space for real overflow; never cross the previous
+                # turn, a shot boundary, or the earlier of the two onset estimates.
+                boundary = sc_start if scene_end is not None else 0.
+                floor = max(boundary, float(seg['start']) - .32, orig_start - .55)
+                lead = max(0, orig_start - floor)
             earliest = max(0.0, orig_start - lead, prev_end + required_gap if prev_end else 0.0)
             aligned_start = min(aligned_start, max(earliest, deadline - tts_duration))
             slot_duration = max(0.1, deadline - aligned_start)
@@ -596,7 +604,10 @@ def _alignment_steps(path, context, stream=None):
             samples, sr = sf.read(src_wav, dtype='float32', always_2d=True)
             audible_duration -= _leading_silence(samples.mean(axis=1), sr) / sr
         ratio = audible_duration / slot_duration
-        tempo = min(ratio, MAX_NATURAL_TEMPO) if ratio > 1.01 else 1.0
+        fragile = eleven and any(tag in ('whispers','softly','tearful','crying','breathy','hushed')
+                                 for tag in tts_item.get('speechStyle', []))
+        limit = 1.055 if fragile else MAX_NATURAL_TEMPO
+        tempo = min(ratio, limit) if ratio > 1.01 else 1.0
 
         from app.services.tts import resolve_voice_attributes
 

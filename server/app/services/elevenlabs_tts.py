@@ -12,7 +12,8 @@ import httpx
 
 from app.core.config import ROOT, settings
 from app.services.eleven_pronunciation import prepare_text, correct_spelling
-from app.services.eleven_direction import TAGS, direct
+from app.services.eleven_direction import TAGS, direct, articulate
+from app.services.eleven_audio import finish_pcm
 from app.services.gemini_client import AIError
 from app.services.take_selection import select_wav
 from app.services.uzbek_dialogue import TAG
@@ -212,12 +213,15 @@ def prepare(request):
         raise ElevenError('ElevenLabs uchun dialog matni bo‘sh.')
     expected, pronunciation = prepare_text(expected, request.voice)
     text, tags = direct(pronunciation, request.segment, perf)
+    text = articulate(text, tags, perf)
     payload = dict(model_id=MODEL, language_code='uz', text=text,
                    voice_settings=dict(stability=0.5, similarity_boost=0.75),
                    **dialogue_context(request.segment, perf.get('neighbors')))
     config = dict(version=2, format='pcm_24000', verification=request.verification,
                   revision=perf.get('takeRevision', 0), payload=payload, target=perf['targetSeconds'],
                   source=perf.get('sourceDelivery', {}))
+    if tags:
+        config.update(finishing=1, preservePauses=bool(perf.get('events')))
 
     def render(attempt):
         request.context.check_stop()
@@ -242,6 +246,7 @@ def prepare(request):
             with tmp.open('xb') as handle:
                 handle.write(raw)
             tmp.replace(path)
+        raw = finish_pcm(raw, tags, perf)
         out = io.BytesIO()
         with wave.open(out, 'wb') as wav:
             wav.setparams((1, 2, 24000, 0, 'NONE', ''))
